@@ -107,6 +107,9 @@ import com.hazelcast.cluster.Address;
 import com.hazelcast.internal.serialization.Data;
 import com.hazelcast.internal.serialization.InternalSerializationService;
 import com.hazelcast.map.IMap;
+import com.hazelcast.nio.ObjectDataInput;
+import com.hazelcast.nio.ObjectDataOutput;
+import com.hazelcast.nio.serialization.DataSerializable;
 import com.hazelcast.spi.impl.operationservice.Operation;
 import com.sun.management.OperatingSystemMXBean;
 import oshi.hardware.GlobalMemory;
@@ -1034,6 +1037,62 @@ class JobProcessLifecycleRegressionTest extends AbstractSeaTunnelServerTest {
             assertFalse(reverseDisconnected.get());
         } finally {
             releaseMember.countDown();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void inFlightSerializationChargesBytesAndReturnsThemOnFailure() throws Exception {
+        InternalSerializationService serializer =
+                (InternalSerializationService) nodeEngine.getSerializationService();
+        CountDownLatch encoding = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        DataSerializable blocker =
+                new DataSerializable() {
+                    @Override
+                    public void writeData(ObjectDataOutput out) throws IOException {
+                        encoding.countDown();
+                        try {
+                            release.await(15, TimeUnit.SECONDS);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                        }
+                        throw new IOException("injected serialization failure");
+                    }
+
+                    @Override
+                    public void readData(ObjectDataInput in) {
+                        throw new AssertionError("Partial frame was delivered");
+                    }
+                };
+        var pool = Executors.newSingleThreadExecutor();
+        try (PipedInputStream input = new PipedInputStream();
+                PipedOutputStream output = new PipedOutputStream(input);
+                JobProcessChannel channel =
+                        new JobProcessChannel(serializer, input, output, ignored -> {})) {
+            // Hold a frame in the encoder before enqueueing it. A second request cannot
+            // spend the same bytes, even though the writer queue is completely empty.
+            Future<CompletableFuture<Object>> first =
+                    pool.submit(
+                            () -> channel.request("member", new byte[25 * 1024 * 1024], blocker));
+            try {
+                assertTrue(encoding.await(10, TimeUnit.SECONDS));
+                assertTrue(channel.underPressure());
+                assertTrue(
+                        channel.request("member", new byte[8 * 1024 * 1024])
+                                .isCompletedExceptionally());
+                assertEquals(0, input.available());
+            } finally {
+                release.countDown();
+            }
+            assertTrue(first.get(5, TimeUnit.SECONDS).isCompletedExceptionally());
+            assertFalse(channel.underPressure());
+            assertFalse(
+                    channel.request("member", new byte[8 * 1024 * 1024])
+                            .isCompletedExceptionally());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
         }
     }
 

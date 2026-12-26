@@ -45,6 +45,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.IntPredicate;
 
 /**
  * Bidirectional RPC with independent request IDs in each direction. Only the owning worker holds
@@ -93,6 +94,8 @@ final class JobProcessChannel implements AutoCloseable {
     // Separate outbound byte pools prevent saturated ordinary traffic from starving multi-MiB
     // checkpoint acknowledgements, control commands, leases, or peer replies.
     private final Semaphore ordinaryOutboundBytes = new Semaphore(MAX_ORDINARY_BYTES);
+    // Only checkpoints wait for bytes. Two partial frames waiting on one another cannot drain.
+    private final Semaphore checkpointEncoder = new Semaphore(1, true);
     private final Semaphore checkpointOutboundBytes = new Semaphore(MAX_CHECKPOINT_BYTES);
     private final Semaphore priorityOutboundBytes = new Semaphore(MAX_PRIORITY_BYTES);
     private final Semaphore inboundBytes = new Semaphore(MAX_INBOUND_BYTES);
@@ -315,8 +318,16 @@ final class JobProcessChannel implements AutoCloseable {
     static final class Frame extends ByteArrayOutputStream {
         private final int limit;
 
+        private final IntPredicate acquire;
+        private int charged;
+
         Frame(int limit) {
+            this(limit, bytes -> true);
+        }
+
+        Frame(int limit, IntPredicate acquire) {
             this.limit = limit;
+            this.acquire = acquire;
         }
 
         @Override
@@ -335,6 +346,11 @@ final class JobProcessChannel implements AutoCloseable {
             if (additional > limit - count) {
                 throw new IllegalStateException("Job IPC outbound byte limit exceeded");
             }
+            // Reserve before ByteArrayOutputStream grows, including concurrent encoders.
+            if (!acquire.test(additional)) {
+                throw new RejectedExecutionException("Job IPC outbound byte budget saturated");
+            }
+            charged += additional;
         }
     }
 
@@ -360,33 +376,68 @@ final class JobProcessChannel implements AutoCloseable {
         }
     }
 
-    private Frame serializeFrame(long id, String command, int limit, Object... args)
+    private Frame serializeFrame(long id, String command, TrafficClass trafficClass, Object... args)
             throws IOException {
-        Frame frame = new Frame(limit);
-        try (ObjectDataOutputStream data = new ObjectDataOutputStream(frame, serializer)) {
-            data.writeLong(id);
-            data.writeString(command);
-            for (Object arg : args) {
-                data.writeObject(arg);
+        Semaphore budget = outboundBudgetFor(trafficClass);
+        boolean checkpoint = trafficClass == TrafficClass.CHECKPOINT;
+        long deadline =
+                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CHECKPOINT_BYTE_WAIT_MILLIS);
+        Frame frame =
+                new Frame(
+                        maxFrameBytesFor(trafficClass),
+                        checkpoint
+                                ? bytes -> acquireCheckpointBytes(bytes, deadline)
+                                : budget::tryAcquire);
+        if (checkpoint) {
+            try {
+                if (!checkpointEncoder.tryAcquire(
+                        CHECKPOINT_BYTE_WAIT_MILLIS, TimeUnit.MILLISECONDS)) {
+                    throw new IOException("Timed out waiting for checkpoint encoder");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for checkpoint encoder", e);
             }
         }
-        return frame;
+        boolean complete = false;
+        try {
+            try (ObjectDataOutputStream data = new ObjectDataOutputStream(frame, serializer)) {
+                data.writeLong(id);
+                data.writeString(command);
+                for (Object arg : args) {
+                    data.writeObject(arg);
+                }
+            }
+            complete = true;
+            return frame;
+        } finally {
+            // The writer owns only complete frames. Return every partial charge on failure.
+            if (!complete) {
+                budget.release(frame.charged);
+            }
+            if (checkpoint) {
+                checkpointEncoder.release();
+            }
+        }
     }
 
-    private boolean acquireCheckpointBytes(int bytes) throws InterruptedException {
+    private boolean acquireCheckpointBytes(int bytes, long deadline) {
         if (checkpointOutboundBytes.tryAcquire(bytes)) {
             return true;
         }
-        long deadline =
-                System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CHECKPOINT_BYTE_WAIT_MILLIS);
         while (!closed.get()) {
             long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
             if (remainingMs <= 0) {
                 return false;
             }
-            if (checkpointOutboundBytes.tryAcquire(
-                    bytes, Math.min(100L, remainingMs), TimeUnit.MILLISECONDS)) {
-                return true;
+            try {
+                if (checkpointOutboundBytes.tryAcquire(
+                        bytes, Math.min(100L, remainingMs), TimeUnit.MILLISECONDS)) {
+                    return true;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RejectedExecutionException("Interrupted waiting for checkpoint bytes", e);
             }
         }
         return false;
@@ -408,7 +459,12 @@ final class JobProcessChannel implements AutoCloseable {
         int maxBytes = maxFrameBytesFor(trafficClass);
         Frame frame;
         try {
-            frame = serializeFrame(id, command, maxBytes, args);
+            frame = serializeFrame(id, command, trafficClass, args);
+        } catch (RejectedExecutionException saturated) {
+            future.completeExceptionally(
+                    new IOException(
+                            "Job channel outbound byte budget saturated: " + command, saturated));
+            return;
         } catch (IllegalStateException oversized) {
             future.completeExceptionally(
                     new IOException(
@@ -420,28 +476,9 @@ final class JobProcessChannel implements AutoCloseable {
                     new IOException("Failed to serialize job IPC request: " + command, e));
             return;
         }
-        int size = frame.size();
-        boolean acquired;
-        if (trafficClass == TrafficClass.CHECKPOINT) {
-            try {
-                acquired = acquireCheckpointBytes(size);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                future.completeExceptionally(
-                        new IOException(
-                                "Interrupted waiting for checkpoint byte budget: " + command,
-                                interrupted));
-                return;
-            }
-        } else {
-            acquired = budget.tryAcquire(size);
-        }
-        if (!acquired || closed.get()) {
-            if (acquired) {
-                budget.release(size);
-            }
-            future.completeExceptionally(
-                    new IOException("Job channel outbound byte budget saturated: " + command));
+        if (closed.get()) {
+            budget.release(frame.size());
+            future.completeExceptionally(new IOException("Job channel closed: " + command));
             return;
         }
         enqueueFrame(frame, budget, future);
@@ -451,7 +488,7 @@ final class JobProcessChannel implements AutoCloseable {
     private void sendReply(long id, String command, Object... args) {
         Frame frame;
         try {
-            frame = serializeFrame(id, command, MAX_PRIORITY_BYTES, args);
+            frame = serializeFrame(id, command, TrafficClass.CONTROL, args);
         } catch (IllegalStateException oversized) {
             if (!FAILURE.equals(command)) {
                 sendReply(id, FAILURE, "Job IPC reply exceeds byte limit");
@@ -461,11 +498,6 @@ final class JobProcessChannel implements AutoCloseable {
             return;
         } catch (Exception e) {
             fail(e);
-            return;
-        }
-        int size = frame.size();
-        if (!priorityOutboundBytes.tryAcquire(size)) {
-            fail(new IOException("Job IPC reply write queue full"));
             return;
         }
         enqueueFrame(frame, priorityOutboundBytes, null);
