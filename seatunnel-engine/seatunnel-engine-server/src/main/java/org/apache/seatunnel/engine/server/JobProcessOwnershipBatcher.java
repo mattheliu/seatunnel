@@ -18,7 +18,7 @@
 package org.apache.seatunnel.engine.server;
 
 import org.apache.seatunnel.engine.common.utils.concurrent.CompletableFuture;
-import org.apache.seatunnel.engine.server.execution.TaskGroupLocation;
+import org.apache.seatunnel.engine.server.task.operation.CheckTaskGroupOwnershipOperation.OwnershipClaim;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -50,16 +50,16 @@ import java.util.function.Function;
  */
 final class JobProcessOwnershipBatcher {
     private static final class Waiter {
-        private final Set<TaskGroupLocation> requested;
-        private final CompletableFuture<Map<TaskGroupLocation, Byte>> future =
+        private final Set<OwnershipClaim> requested;
+        private final CompletableFuture<Map<OwnershipClaim, Byte>> future =
                 new CompletableFuture<>();
 
-        Waiter(Collection<TaskGroupLocation> requested) {
+        Waiter(Collection<OwnershipClaim> requested) {
             this.requested = new HashSet<>(requested);
         }
     }
 
-    private final Function<List<TaskGroupLocation>, CompletionStage<byte[]>> sender;
+    private final Function<List<OwnershipClaim>, CompletionStage<byte[]>> sender;
     /** Independent per-caller timeout in milliseconds (0 disables the per-caller timeout). */
     private final long batchTimeoutMs;
     /** Guarded by {@code this}: callers queued for the next physical RPC after the current one. */
@@ -71,8 +71,7 @@ final class JobProcessOwnershipBatcher {
     private boolean inFlight;
 
     JobProcessOwnershipBatcher(
-            Function<List<TaskGroupLocation>, CompletionStage<byte[]>> sender,
-            long batchTimeoutMs) {
+            Function<List<OwnershipClaim>, CompletionStage<byte[]>> sender, long batchTimeoutMs) {
         this.sender = sender;
         this.batchTimeoutMs = batchTimeoutMs;
     }
@@ -81,7 +80,7 @@ final class JobProcessOwnershipBatcher {
      * Enqueues a fresh ownership check for {@code groups}. Returns a future mapping each requested
      * group to its 3-state ownership code ({@code OWNED}, {@code REVOKED}, or {@code RETRYABLE}).
      */
-    CompletableFuture<Map<TaskGroupLocation, Byte>> check(Collection<TaskGroupLocation> groups) {
+    CompletableFuture<Map<OwnershipClaim, Byte>> check(Collection<OwnershipClaim> groups) {
         if (groups.isEmpty()) {
             return CompletableFuture.completedFuture(Map.of());
         }
@@ -133,13 +132,14 @@ final class JobProcessOwnershipBatcher {
                 }
                 continue;
             }
-            Map<TaskGroupLocation, Integer> indexByGroup = new LinkedHashMap<>();
+            // Never coalesce distinct allocations at the same task location.
+            Map<OwnershipClaim, Integer> indexByGroup = new LinkedHashMap<>();
             for (Waiter waiter : batch) {
-                for (TaskGroupLocation group : waiter.requested) {
+                for (OwnershipClaim group : waiter.requested) {
                     indexByGroup.putIfAbsent(group, indexByGroup.size());
                 }
             }
-            List<TaskGroupLocation> union = new ArrayList<>(indexByGroup.keySet());
+            List<OwnershipClaim> union = new ArrayList<>(indexByGroup.keySet());
             CompletionStage<byte[]> rpc;
             try {
                 rpc = sender.apply(union);
@@ -188,7 +188,7 @@ final class JobProcessOwnershipBatcher {
      */
     private List<Waiter> finish(
             List<Waiter> batch,
-            Map<TaskGroupLocation, Integer> indexByGroup,
+            Map<OwnershipClaim, Integer> indexByGroup,
             byte[] statuses,
             Throwable error) {
         List<Waiter> next = null;
@@ -211,8 +211,8 @@ final class JobProcessOwnershipBatcher {
                 if (waiter.future.isDone()) {
                     continue;
                 }
-                Map<TaskGroupLocation, Byte> result = new HashMap<>(waiter.requested.size());
-                for (TaskGroupLocation group : waiter.requested) {
+                Map<OwnershipClaim, Byte> result = new HashMap<>(waiter.requested.size());
+                for (OwnershipClaim group : waiter.requested) {
                     Integer idx = indexByGroup.get(group);
                     if (idx != null) {
                         result.put(group, statuses[idx]);

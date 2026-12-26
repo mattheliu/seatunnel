@@ -21,6 +21,7 @@ import org.apache.seatunnel.engine.common.utils.concurrent.CompletableFuture;
 import org.apache.seatunnel.engine.server.execution.TaskGroupLocation;
 import org.apache.seatunnel.engine.server.master.JobMaster;
 import org.apache.seatunnel.engine.server.task.operation.CheckTaskGroupOwnershipOperation;
+import org.apache.seatunnel.engine.server.task.operation.CheckTaskGroupOwnershipOperation.OwnershipClaim;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -62,15 +63,19 @@ import static org.mockito.Mockito.when;
 
 class CheckTaskGroupOwnershipOperationTest {
 
+    private static OwnershipClaim claim(long job, int pipeline, long group) {
+        return new OwnershipClaim(new TaskGroupLocation(job, pipeline, group), "grant-" + group);
+    }
+
     @Test
     void batchesPerPipelineAndSerializesCompactly() throws Exception {
         InternalSerializationService serializer =
                 (InternalSerializationService) new DefaultSerializationServiceBuilder().build();
         Address worker = new Address("127.0.0.1", 5801);
-        TaskGroupLocation g1 = new TaskGroupLocation(10L, 1, 1L);
-        TaskGroupLocation g2 = new TaskGroupLocation(10L, 1, 2L);
-        TaskGroupLocation g3 = new TaskGroupLocation(10L, 2, 1L);
-        TaskGroupLocation missingJob = new TaskGroupLocation(99L, 1, 1L);
+        OwnershipClaim g1 = claim(10L, 1, 1L);
+        OwnershipClaim g2 = new OwnershipClaim(g1.getLocation(), "replacement");
+        OwnershipClaim g3 = claim(10L, 2, 1L);
+        OwnershipClaim missingJob = claim(99L, 1, 1L);
 
         CheckTaskGroupOwnershipOperation original =
                 new CheckTaskGroupOwnershipOperation(List.of(g1, g2, g3, missingJob));
@@ -102,7 +107,7 @@ class CheckTaskGroupOwnershipOperationTest {
     @Test
     void restoreFinishingBetweenLookupAndDecisionCannotRevokeAHealthyChild() throws Exception {
         Address worker = new Address("127.0.0.1", 5801);
-        TaskGroupLocation group = new TaskGroupLocation(71L, 1, 1L);
+        OwnershipClaim group = claim(71L, 1, 1L);
         SeaTunnelServer server = Mockito.mock(SeaTunnelServer.class);
         CoordinatorService coordinator = Mockito.mock(CoordinatorService.class);
         when(server.getCoordinatorService()).thenReturn(coordinator);
@@ -127,8 +132,8 @@ class CheckTaskGroupOwnershipOperationTest {
     @Test
     void returnsRetryableDuringMasterRecoveryAndRevokedAfterwards() throws Exception {
         Address worker = new Address("127.0.0.1", 5801);
-        TaskGroupLocation restoringJob = new TaskGroupLocation(50L, 1, 1L);
-        TaskGroupLocation revokedJob = new TaskGroupLocation(60L, 1, 1L);
+        OwnershipClaim restoringJob = claim(50L, 1, 1L);
+        OwnershipClaim revokedJob = claim(60L, 1, 1L);
 
         SeaTunnelServer server = Mockito.mock(SeaTunnelServer.class);
         CoordinatorService coordinator = Mockito.mock(CoordinatorService.class);
@@ -161,11 +166,13 @@ class CheckTaskGroupOwnershipOperationTest {
     @Test
     @Timeout(10)
     void batcherIsLinearizableCoalescesWaitersAndDeduplicates() throws Exception {
-        TaskGroupLocation a = new TaskGroupLocation(1L, 1, 1L);
-        TaskGroupLocation b = new TaskGroupLocation(2L, 1, 1L);
-        TaskGroupLocation c = new TaskGroupLocation(3L, 1, 1L);
+        OwnershipClaim a = claim(1L, 1, 1L);
+        OwnershipClaim b = claim(2L, 1, 1L);
+        // The same location is now owned by a different allocation. Its verdict must stay
+        // independent.
+        OwnershipClaim c = new OwnershipClaim(b.getLocation(), "replacement");
 
-        List<List<TaskGroupLocation>> sent = new ArrayList<>();
+        List<List<OwnershipClaim>> sent = new ArrayList<>();
         List<CompletableFuture<byte[]>> replies = new ArrayList<>();
         JobProcessOwnershipBatcher batcher =
                 new JobProcessOwnershipBatcher(
@@ -177,9 +184,9 @@ class CheckTaskGroupOwnershipOperationTest {
                         },
                         5000);
 
-        CompletableFuture<Map<TaskGroupLocation, Byte>> f1 = batcher.check(Set.of(a));
-        CompletableFuture<Map<TaskGroupLocation, Byte>> f2 = batcher.check(Set.of(a, b));
-        CompletableFuture<Map<TaskGroupLocation, Byte>> f3 = batcher.check(Set.of(b, c));
+        CompletableFuture<Map<OwnershipClaim, Byte>> f1 = batcher.check(Set.of(a));
+        CompletableFuture<Map<OwnershipClaim, Byte>> f2 = batcher.check(Set.of(a, b));
+        CompletableFuture<Map<OwnershipClaim, Byte>> f3 = batcher.check(Set.of(b, c));
 
         // Only one RPC in flight; f2 and f3 wait for a fresh second batch.
         assertEquals(1, sent.size());
@@ -208,8 +215,8 @@ class CheckTaskGroupOwnershipOperationTest {
     @Timeout(10)
     void batcherNeverOverlapsPhysicalRpcsWhenCallerTimesOutAndLateSuccessCannotGrantLease()
             throws Exception {
-        TaskGroupLocation g1 = new TaskGroupLocation(1L, 1, 1L);
-        TaskGroupLocation g2 = new TaskGroupLocation(2L, 1, 1L);
+        OwnershipClaim g1 = claim(1L, 1, 1L);
+        OwnershipClaim g2 = claim(2L, 1, 1L);
         AtomicInteger calls = new AtomicInteger();
         AtomicInteger inFlightNow = new AtomicInteger();
         AtomicInteger maxConcurrent = new AtomicInteger();
@@ -233,7 +240,7 @@ class CheckTaskGroupOwnershipOperationTest {
                         100);
 
         // Caller 1 starts physical RPC #1 and expires on its own timeout while RPC #1 stays open.
-        CompletableFuture<Map<TaskGroupLocation, Byte>> caller1 = batcher.check(Set.of(g1));
+        CompletableFuture<Map<OwnershipClaim, Byte>> caller1 = batcher.check(Set.of(g1));
         ExecutionException timeout1 =
                 assertThrows(ExecutionException.class, () -> caller1.get(3, TimeUnit.SECONDS));
         assertTrue(timeout1.getCause() instanceof TimeoutException);
@@ -241,7 +248,7 @@ class CheckTaskGroupOwnershipOperationTest {
         assertEquals(1, inFlightNow.get());
 
         // Caller 2 arrives while physical RPC #1 is still unresolved: must NOT launch RPC #2.
-        CompletableFuture<Map<TaskGroupLocation, Byte>> caller2 = batcher.check(Set.of(g2));
+        CompletableFuture<Map<OwnershipClaim, Byte>> caller2 = batcher.check(Set.of(g2));
         ExecutionException timeout2 =
                 assertThrows(ExecutionException.class, () -> caller2.get(3, TimeUnit.SECONDS));
         assertTrue(timeout2.getCause() instanceof TimeoutException);
@@ -263,9 +270,9 @@ class CheckTaskGroupOwnershipOperationTest {
     @Test
     void oneFailingJobDoesNotPoisonHealthyJobsInSameBatch() throws Exception {
         Address worker = new Address("127.0.0.1", 5801);
-        TaskGroupLocation brokenP1 = new TaskGroupLocation(10L, 1, 1L);
-        TaskGroupLocation brokenP2 = new TaskGroupLocation(10L, 2, 1L);
-        TaskGroupLocation healthy = new TaskGroupLocation(20L, 1, 1L);
+        OwnershipClaim brokenP1 = claim(10L, 1, 1L);
+        OwnershipClaim brokenP2 = claim(10L, 2, 1L);
+        OwnershipClaim healthy = claim(20L, 1, 1L);
 
         CheckTaskGroupOwnershipOperation op =
                 new CheckTaskGroupOwnershipOperation(List.of(brokenP1, brokenP2, healthy));
@@ -312,7 +319,7 @@ class CheckTaskGroupOwnershipOperationTest {
     @Test
     @Timeout(10)
     void batcherSkipsCanceledWaitersAndHandlesSynchronousFailureStorm() throws Exception {
-        TaskGroupLocation g = new TaskGroupLocation(1L, 1, 1L);
+        OwnershipClaim g = claim(1L, 1, 1L);
         CompletableFuture<byte[]> first = new CompletableFuture<>();
         AtomicInteger calls = new AtomicInteger();
         JobProcessOwnershipBatcher batcher =
@@ -325,8 +332,8 @@ class CheckTaskGroupOwnershipOperationTest {
                         },
                         5000);
 
-        CompletableFuture<Map<TaskGroupLocation, Byte>> active = batcher.check(Set.of(g));
-        CompletableFuture<Map<TaskGroupLocation, Byte>> canceled = batcher.check(Set.of(g));
+        CompletableFuture<Map<OwnershipClaim, Byte>> active = batcher.check(Set.of(g));
+        CompletableFuture<Map<OwnershipClaim, Byte>> canceled = batcher.check(Set.of(g));
         canceled.cancel(false);
         first.complete(new byte[] {OWNED});
         assertEquals(Map.of(g, OWNED), active.get(3, TimeUnit.SECONDS));

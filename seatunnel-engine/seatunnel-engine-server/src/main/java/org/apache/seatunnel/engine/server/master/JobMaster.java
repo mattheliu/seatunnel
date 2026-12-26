@@ -83,6 +83,7 @@ import org.apache.seatunnel.engine.server.metrics.JobMetricsUtil;
 import org.apache.seatunnel.engine.server.resourcemanager.AbstractResourceManager;
 import org.apache.seatunnel.engine.server.resourcemanager.ResourceManager;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
+import org.apache.seatunnel.engine.server.task.operation.CheckTaskGroupOwnershipOperation.OwnershipClaim;
 import org.apache.seatunnel.engine.server.task.operation.CleanTaskGroupContextOperation;
 import org.apache.seatunnel.engine.server.task.operation.GetTaskGroupMetricsOperation;
 import org.apache.seatunnel.engine.server.utils.NodeEngineUtil;
@@ -1112,20 +1113,25 @@ public class JobMaster {
                 "can't find task group address from taskGroupLocation: " + taskGroupLocation);
     }
 
-    /** Returns the subset of taskGroups in pipelineId currently assigned to worker. */
-    public Set<TaskGroupLocation> filterOwnedTaskGroups(
-            int pipelineId, Collection<TaskGroupLocation> taskGroups, Address worker) {
+    /**
+     * Checks all claims against one pipeline snapshot, including the exact grant on that worker.
+     */
+    public Set<OwnershipClaim> filterOwnedTaskGroups(
+            int pipelineId, Collection<OwnershipClaim> taskGroups, Address worker) {
         PipelineLocation pipelineLocation =
                 new PipelineLocation(jobImmutableInformation.getJobId(), pipelineId);
         Map<TaskGroupLocation, SlotProfile> profiles = ownedSlotProfilesIMap.get(pipelineLocation);
         if (profiles == null || profiles.isEmpty()) {
             return Collections.emptySet();
         }
-        Set<TaskGroupLocation> owned = new HashSet<>();
-        for (TaskGroupLocation taskGroup : taskGroups) {
-            SlotProfile slotProfile = profiles.get(taskGroup);
-            if (slotProfile != null && worker.equals(slotProfile.getWorker())) {
-                owned.add(taskGroup);
+        Set<OwnershipClaim> owned = new HashSet<>();
+        for (OwnershipClaim claim : taskGroups) {
+            SlotProfile slotProfile = profiles.get(claim.getLocation());
+            if (slotProfile != null
+                    && worker.equals(slotProfile.getWorker())
+                    && claim.getSequence() != null
+                    && claim.getSequence().equals(slotProfile.getSequence())) {
+                owned.add(claim);
             }
         }
         return owned;

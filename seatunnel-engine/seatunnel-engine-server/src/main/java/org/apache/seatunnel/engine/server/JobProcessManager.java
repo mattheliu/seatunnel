@@ -42,6 +42,7 @@ import org.apache.seatunnel.engine.server.resourcemanager.worker.WorkerProfile;
 import org.apache.seatunnel.engine.server.task.TaskGroupImmutableInformation;
 import org.apache.seatunnel.engine.server.task.error.StateStoreErrorHandlerCounter;
 import org.apache.seatunnel.engine.server.task.operation.CheckTaskGroupOwnershipOperation;
+import org.apache.seatunnel.engine.server.task.operation.CheckTaskGroupOwnershipOperation.OwnershipClaim;
 import org.apache.seatunnel.engine.server.task.operation.GetTaskGroupAddressOperation;
 import org.apache.seatunnel.engine.server.task.operation.ReportMetricsOperation;
 import org.apache.seatunnel.engine.server.task.operation.TracingOperation;
@@ -309,8 +310,10 @@ public final class JobProcessManager implements AutoCloseable {
 
     // Direct deployments have no slot. A released token must never authorize a later attempt.
     private boolean hasAllocation(long jobId, Deployment deployment) {
-        return deployment.sequence == null
-                || slotsPerJob.getOrDefault(jobId, Set.of()).contains(deployment.sequence);
+        return deployment.claim.getSequence() == null
+                || slotsPerJob
+                        .getOrDefault(jobId, Set.of())
+                        .contains(deployment.claim.getSequence());
     }
 
     /** Advertise global pressure separately from lack of capacity for a new job JVM. */
@@ -451,7 +454,8 @@ public final class JobProcessManager implements AutoCloseable {
     TaskDeployState deploy(TaskGroupImmutableInformation info, String sequence) {
         TaskGroupLocation location = info.getTaskGroupLocation();
         long jobId = info.getJobId();
-        Deployment deployment = new Deployment(info.getExecutionId(), sequence);
+        Deployment deployment =
+                new Deployment(info.getExecutionId(), new OwnershipClaim(location, sequence));
         Child child = null;
         StartingChild pending = null;
         boolean launcher = false;
@@ -518,7 +522,7 @@ public final class JobProcessManager implements AutoCloseable {
         if (previous != null) {
             // A retry at the same location can overlap cancellation of the old attempt.
             if (previous.executionId != deployment.executionId
-                    || !Objects.equals(previous.sequence, sequence)) {
+                    || !Objects.equals(previous.claim.getSequence(), sequence)) {
                 return TaskDeployState.failed(
                         new IllegalStateException("Another deployment still owns " + location));
             }
@@ -757,7 +761,7 @@ public final class JobProcessManager implements AutoCloseable {
         TaskGroupImmutableInformation local;
         try {
             local = resolveJars(info);
-            if (!child.owns(location)) {
+            if (!child.owns(deployment.claim)) {
                 throw new IllegalStateException("Worker no longer owns " + location);
             }
         } catch (RuntimeException e) {
@@ -986,7 +990,7 @@ public final class JobProcessManager implements AutoCloseable {
             if (child == null || child.draining || child.groups.containsKey(location)) {
                 return;
             }
-            boolean removedRetained = child.retained.remove(location);
+            boolean removedRetained = child.retained.remove(location) != null;
             if (removedRetained && child.groups.isEmpty() && child.retained.isEmpty()) {
                 child.draining = true;
                 stopChild = true;
@@ -1054,10 +1058,10 @@ public final class JobProcessManager implements AutoCloseable {
             boolean retainFinished =
                     terminal != null && terminal.getExecutionState() == ExecutionState.FINISHED;
             if (retainFinished) {
-                child.retained.add(group);
+                child.retained.put(group, deployment.claim);
             } else if (child.groups.isEmpty()) {
                 boolean otherPipelineRetained =
-                        child.retained.stream()
+                        child.retained.keySet().stream()
                                 .anyMatch(r -> r.getPipelineId() != group.getPipelineId());
                 if (!otherPipelineRetained) {
                     // A bounded stop may time out or be interrupted. The exit callback owns the
@@ -1172,7 +1176,7 @@ public final class JobProcessManager implements AutoCloseable {
                     byGroup.entrySet()) {
                 TaskGroupLocation group = entry.getKey();
                 if (!child.groups.containsKey(group)
-                        && !child.retained.contains(group)
+                        && !child.retained.containsKey(group)
                         && !group.equals(child.lastGroup)) {
                     continue;
                 }
@@ -1194,7 +1198,7 @@ public final class JobProcessManager implements AutoCloseable {
             Child live = jobProcesses.get(candidate.getJobId());
             if (live == null
                     || (!live.groups.containsKey(candidate)
-                            && !live.retained.contains(candidate)
+                            && !live.retained.containsKey(candidate)
                             && !candidate.equals(live.lastGroup))) {
                 iterator.remove();
             }
@@ -1310,16 +1314,16 @@ public final class JobProcessManager implements AutoCloseable {
     /** A location may be reused after restore while another pipeline keeps this JVM alive. */
     private static final class Deployment {
         private final long executionId;
-        private final String sequence;
+        private final OwnershipClaim claim;
         private final CompletableFuture<TaskDeployState> result = new CompletableFuture<>();
         // All three flags are guarded by JobProcessManager.this.
         private boolean cancelRequested;
         private boolean dispatched;
         private boolean syncDeployFailed;
 
-        Deployment(long executionId, String sequence) {
+        Deployment(long executionId, OwnershipClaim claim) {
             this.executionId = executionId;
-            this.sequence = sequence;
+            this.claim = claim;
         }
     }
 
@@ -1337,7 +1341,7 @@ public final class JobProcessManager implements AutoCloseable {
         private volatile Map<TaskLocation, String> taskNames = Map.of();
         private final Map<TaskGroupLocation, Deployment> groups = new HashMap<>();
         /** FINISHED task groups kept reachable for late checkpoint callbacks until clean(). */
-        private final Set<TaskGroupLocation> retained = new HashSet<>();
+        private final Map<TaskGroupLocation, OwnershipClaim> retained = new HashMap<>();
         /** True once stop() has been committed for this generation; blocks new attachments. */
         private boolean draining;
         // Even a rejected final deployment (no terminal report) must finish cleanup.
@@ -1471,17 +1475,17 @@ public final class JobProcessManager implements AutoCloseable {
 
         // A member can retain a stale view of its own slots during a partition. Ask the
         // coordinator via the worker-level batched ownership RPC, never a local slot cache.
-        private Map<TaskGroupLocation, Byte> verifyOwned(Set<TaskGroupLocation> requested) {
+        private Map<OwnershipClaim, Byte> verifyOwned(Set<OwnershipClaim> requested) {
             if (!node.isRunning()) {
-                Map<TaskGroupLocation, Byte> revoked = new HashMap<>(requested.size());
-                for (TaskGroupLocation group : requested) {
+                Map<OwnershipClaim, Byte> revoked = new HashMap<>(requested.size());
+                for (OwnershipClaim group : requested) {
                     revoked.put(group, CheckTaskGroupOwnershipOperation.REVOKED);
                 }
                 return revoked;
             }
             if (localMaster && node.getThisAddress().equals(node.getMasterAddress())) {
-                Map<TaskGroupLocation, Byte> owned = new HashMap<>(requested.size());
-                for (TaskGroupLocation group : requested) {
+                Map<OwnershipClaim, Byte> owned = new HashMap<>(requested.size());
+                for (OwnershipClaim group : requested) {
                     owned.put(group, CheckTaskGroupOwnershipOperation.OWNED);
                 }
                 return owned;
@@ -1489,8 +1493,7 @@ public final class JobProcessManager implements AutoCloseable {
             if (requested.isEmpty()) {
                 return Map.of();
             }
-            CompletableFuture<Map<TaskGroupLocation, Byte>> future =
-                    ownershipBatcher.check(requested);
+            CompletableFuture<Map<OwnershipClaim, Byte>> future = ownershipBatcher.check(requested);
             try {
                 return future.get(leaseMillis, TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
@@ -1503,7 +1506,7 @@ public final class JobProcessManager implements AutoCloseable {
             }
         }
 
-        private boolean owns(TaskGroupLocation group) {
+        private boolean owns(OwnershipClaim group) {
             return Byte.valueOf(CheckTaskGroupOwnershipOperation.OWNED)
                     .equals(verifyOwned(Set.of(group)).get(group));
         }
@@ -1526,39 +1529,38 @@ public final class JobProcessManager implements AutoCloseable {
             if (!node.isRunning()) {
                 return false;
             }
-            Map<TaskGroupLocation, Deployment> active = new HashMap<>();
-            Set<TaskGroupLocation> retainedCopy = Set.of();
+            Map<OwnershipClaim, Deployment> active = new HashMap<>();
+            Set<OwnershipClaim> retainedCopy = Set.of();
             synchronized (JobProcessManager.this) {
                 // A force stop can release a slot before a blocked task exits. Even a
                 // colocated master must fence this JVM. FINISHED callbacks need no live slot.
-                for (Map.Entry<TaskGroupLocation, Deployment> entry : groups.entrySet()) {
-                    Deployment deployment = entry.getValue();
+                for (Deployment deployment : groups.values()) {
                     if (deployment.dispatched) {
                         if (!hasAllocation(jobId, deployment)) {
                             return false;
                         }
-                        active.put(entry.getKey(), deployment);
+                        active.put(deployment.claim, deployment);
                     }
                 }
                 if (localMaster && node.getThisAddress().equals(node.getMasterAddress())) {
                     return true;
                 }
                 if (active.isEmpty() && !retained.isEmpty()) {
-                    retainedCopy = new HashSet<>(retained);
+                    retainedCopy = new HashSet<>(retained.values());
                 }
             }
             if (!active.isEmpty()) {
-                Map<TaskGroupLocation, Byte> statuses = verifyOwned(active.keySet());
+                Map<OwnershipClaim, Byte> statuses = verifyOwned(active.keySet());
                 boolean retryable = false;
-                for (Map.Entry<TaskGroupLocation, Deployment> entry : active.entrySet()) {
-                    TaskGroupLocation group = entry.getKey();
+                for (Map.Entry<OwnershipClaim, Deployment> entry : active.entrySet()) {
+                    OwnershipClaim group = entry.getKey();
                     byte status =
                             statuses.getOrDefault(group, CheckTaskGroupOwnershipOperation.REVOKED);
                     if (status == CheckTaskGroupOwnershipOperation.OWNED) {
                         continue;
                     }
                     synchronized (JobProcessManager.this) {
-                        if (groups.get(group) != entry.getValue()) {
+                        if (groups.get(group.getLocation()) != entry.getValue()) {
                             continue;
                         }
                     }
@@ -1575,9 +1577,9 @@ public final class JobProcessManager implements AutoCloseable {
                 return true;
             }
             if (!retainedCopy.isEmpty()) {
-                Map<TaskGroupLocation, Byte> statuses = verifyOwned(retainedCopy);
+                Map<OwnershipClaim, Byte> statuses = verifyOwned(retainedCopy);
                 boolean anyRetryable = false;
-                for (TaskGroupLocation group : retainedCopy) {
+                for (OwnershipClaim group : retainedCopy) {
                     byte status =
                             statuses.getOrDefault(group, CheckTaskGroupOwnershipOperation.REVOKED);
                     if (status == CheckTaskGroupOwnershipOperation.OWNED) {
@@ -1591,6 +1593,14 @@ public final class JobProcessManager implements AutoCloseable {
                     throw new IllegalStateException(
                             "Retained ownership temporarily unresolved during master recovery for job "
                                     + jobId);
+                }
+                synchronized (JobProcessManager.this) {
+                    // A new deployment may have replaced the finished claim during the RPC.
+                    // A stale revocation must neither stop nor renew its replacement.
+                    if (!groups.isEmpty() || !retainedCopy.containsAll(retained.values())) {
+                        throw new IllegalStateException(
+                                "Process ownership changed during renewal for job " + jobId);
+                    }
                 }
                 // All retained groups are definitively gone on the master; retire orphaned child.
                 return false;

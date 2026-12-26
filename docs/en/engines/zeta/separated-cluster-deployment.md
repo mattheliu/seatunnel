@@ -745,7 +745,10 @@ from a temporary argument file. The worker needs a writable JVM temporary direct
 A child needs a fresh reply from its worker to keep writing. For a remote master the
 worker coalesces ownership checks into at most one in-flight physical
 `CheckTaskGroupOwnershipOperation` RPC per worker, grouping lookups per pipeline on the master
-without reusing an older batch for new callers. Individual callers expire independently on their
+without reusing an older batch for new callers. For deployment and renewal, the master checks
+both the worker address and the slot allocation sequence. Reassigning a task group to the same
+worker under a different grant revokes the old claim. Finished groups keep the original sequence
+for late checkpoint callbacks without occupying a slot. Individual callers expire independently on their
 own lease deadline without launching an overlapping physical RPC while an earlier transport call is
 still unresolved. Each task group receives a three-state outcome (`OWNED`, `REVOKED`, or
 `RETRYABLE`): unresolved lookups during master-switch recovery or transient per-job errors return

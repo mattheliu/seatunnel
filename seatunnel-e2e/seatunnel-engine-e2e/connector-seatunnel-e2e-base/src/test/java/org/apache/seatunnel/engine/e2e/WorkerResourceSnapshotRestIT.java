@@ -32,6 +32,9 @@ import org.apache.seatunnel.engine.common.utils.concurrent.CompletableFuture;
 import org.apache.seatunnel.engine.server.CoordinatorService;
 import org.apache.seatunnel.engine.server.SeaTunnelServer;
 import org.apache.seatunnel.engine.server.SeaTunnelServerStarter;
+import org.apache.seatunnel.engine.server.dag.physical.SubPlan;
+import org.apache.seatunnel.engine.server.execution.TaskGroupLocation;
+import org.apache.seatunnel.engine.server.master.JobMaster;
 import org.apache.seatunnel.engine.server.resourcemanager.ResourceManager;
 import org.apache.seatunnel.engine.server.resourcemanager.opeartion.RequestSlotOperation;
 import org.apache.seatunnel.engine.server.resourcemanager.opeartion.WorkerHeartbeatOperation;
@@ -333,6 +336,100 @@ public class WorkerResourceSnapshotRestIT {
             Assertions.assertTrue(server.getSlotService().getWorkerProfile().accepts(92L));
             awaitView(port, address, 2, 2, 0, Collections.emptyList());
         } finally {
+            shutdown(worker);
+            shutdown(master);
+        }
+    }
+
+    /** Model a lost release by leaving the first grant live while the master publishes another. */
+    @Test
+    public void sameWorkerReassignmentRevokesOldProcessLease() throws Exception {
+        String cluster = TestUtils.getClusterName("ProcessLeaseReassignment");
+        int port = getAvailablePort();
+        SeaTunnelConfig masterConfig = buildNodeConfig(cluster, port);
+        SeaTunnelConfig workerConfig = buildNodeConfig(cluster, getAvailablePort());
+        workerConfig.getEngineConfig().setJobProcessLimit(1);
+        workerConfig.getEngineConfig().getSlotServiceConfig().setSlotNum(4);
+        HazelcastInstanceImpl master =
+                SeaTunnelServerStarter.createMasterHazelcastInstance(masterConfig);
+        HazelcastInstanceImpl worker = null;
+        SeaTunnelClient client = null;
+        try {
+            worker = SeaTunnelServerStarter.createWorkerHazelcastInstance(workerConfig);
+            Address address = worker.getCluster().getLocalMember().getAddress();
+            awaitView(port, address.toString(), 4, 4, 0, Collections.emptyList());
+            Common.setDeployMode(DeployMode.CLUSTER);
+            ClientConfig clientConfig = ConfigProvider.locateAndGetClientConfig();
+            clientConfig.setClusterName(cluster);
+            client = new SeaTunnelClient(clientConfig);
+            ClientJobProxy job = submitJob(client, masterConfig, new JobConfig(), HOLDER_CONF);
+            awaitJobStatus(job, JobStatus.RUNNING);
+            long jobId = job.getJobId();
+            SeaTunnelServer server =
+                    master.node.getNodeEngine().getService(SeaTunnelServer.SERVICE_NAME);
+            JobMaster owner = server.getCoordinatorService().getJobMaster(jobId);
+            SubPlan pipeline = owner.getPhysicalPlan().getPipelineList().get(0);
+            TaskGroupLocation group =
+                    pipeline.getPhysicalVertexList().get(0).getTaskGroupLocation();
+            SlotProfile old = owner.getOwnedSlotProfiles(group);
+            List<ProcessHandle> children =
+                    ProcessHandle.current()
+                            .children()
+                            .filter(
+                                    p ->
+                                            p.info()
+                                                    .command()
+                                                    .equals(
+                                                            ProcessHandle.current()
+                                                                    .info()
+                                                                    .command()))
+                            .collect(java.util.stream.Collectors.toList());
+            Assertions.assertEquals(1, children.size());
+            ProcessHandle child = children.get(0);
+            SlotProfile next =
+                    server.getCoordinatorService()
+                            .getResourceManager()
+                            .applyResource(jobId, new ResourceProfile(), Collections.emptyMap())
+                            .get(30, TimeUnit.SECONDS);
+            Assertions.assertEquals(old.getWorker(), next.getWorker());
+            Assertions.assertNotEquals(old.getSequence(), next.getSequence());
+            Map<TaskGroupLocation, SlotProfile> assignments = new LinkedHashMap<>();
+            pipeline.getCoordinatorVertexList()
+                    .forEach(
+                            v ->
+                                    assignments.put(
+                                            v.getTaskGroupLocation(),
+                                            owner.getOwnedSlotProfiles(v.getTaskGroupLocation())));
+            pipeline.getPhysicalVertexList()
+                    .forEach(
+                            v ->
+                                    assignments.put(
+                                            v.getTaskGroupLocation(),
+                                            owner.getOwnedSlotProfiles(v.getTaskGroupLocation())));
+            assignments.put(group, next);
+            Assertions.assertTrue(child.isAlive());
+            owner.setOwnedSlotProfiles(pipeline.getPipelineLocation(), assignments);
+            Assertions.assertEquals(
+                    next.getSequence(), owner.getOwnedSlotProfiles(group).getSequence());
+            log.info(
+                    "Reassigned {} on {} from {} to {}, prior child {}",
+                    group,
+                    address,
+                    old.getSequence(),
+                    next.getSequence(),
+                    child.pid());
+            // Even an unresponsive child has a 15 s hard lease bound.
+            Awaitility.await()
+                    .atMost(20, TimeUnit.SECONDS)
+                    .untilAsserted(
+                            () ->
+                                    Assertions.assertFalse(
+                                            child.isAlive(),
+                                            "Old child still running after reassignment"));
+        } finally {
+            if (client != null) {
+                client.close();
+            }
             shutdown(worker);
             shutdown(master);
         }

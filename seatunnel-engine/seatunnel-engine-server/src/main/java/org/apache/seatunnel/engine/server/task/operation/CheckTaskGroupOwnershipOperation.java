@@ -29,6 +29,7 @@ import com.hazelcast.nio.ObjectDataInput;
 import com.hazelcast.nio.ObjectDataOutput;
 import com.hazelcast.nio.serialization.IdentifiedDataSerializable;
 import com.hazelcast.spi.impl.operationservice.Operation;
+import lombok.Value;
 import lombok.extern.slf4j.Slf4j;
 
 import java.io.IOException;
@@ -65,12 +66,19 @@ public class CheckTaskGroupOwnershipOperation extends Operation
 
     static final int MAX_GROUPS = 100_000;
 
-    private List<TaskGroupLocation> taskGroups;
+    /** A location may be reassigned to the same worker while its previous grant is still live. */
+    @Value
+    public static class OwnershipClaim {
+        TaskGroupLocation location;
+        String sequence;
+    }
+
+    private List<OwnershipClaim> taskGroups;
     private byte[] response;
 
     public CheckTaskGroupOwnershipOperation() {}
 
-    public CheckTaskGroupOwnershipOperation(List<TaskGroupLocation> taskGroups) {
+    public CheckTaskGroupOwnershipOperation(List<OwnershipClaim> taskGroups) {
         this.taskGroups = taskGroups;
     }
 
@@ -92,7 +100,7 @@ public class CheckTaskGroupOwnershipOperation extends Operation
                 for (int i = 0; i < size; i++) {
                     byPipeline
                             .computeIfAbsent(
-                                    taskGroups.get(i).getPipelineLocation(),
+                                    taskGroups.get(i).getLocation().getPipelineLocation(),
                                     ignored -> new ArrayList<>())
                             .add(i);
                 }
@@ -118,11 +126,11 @@ public class CheckTaskGroupOwnershipOperation extends Operation
                             }
                             continue;
                         }
-                        List<TaskGroupLocation> pipelineGroups = new ArrayList<>(indices.size());
+                        List<OwnershipClaim> pipelineGroups = new ArrayList<>(indices.size());
                         for (int idx : indices) {
                             pipelineGroups.add(taskGroups.get(idx));
                         }
-                        Set<TaskGroupLocation> pipelineOwned =
+                        Set<OwnershipClaim> pipelineOwned =
                                 master.filterOwnedTaskGroups(
                                         pipeline.getPipelineId(), pipelineGroups, caller);
                         for (int idx : indices) {
@@ -170,10 +178,12 @@ public class CheckTaskGroupOwnershipOperation extends Operation
         int size = taskGroups == null ? 0 : taskGroups.size();
         out.writeInt(size);
         for (int i = 0; i < size; i++) {
-            TaskGroupLocation group = taskGroups.get(i);
+            OwnershipClaim claim = taskGroups.get(i);
+            TaskGroupLocation group = claim.getLocation();
             out.writeLong(group.getJobId());
             out.writeInt(group.getPipelineId());
             out.writeLong(group.getTaskGroupId());
+            out.writeString(claim.getSequence());
         }
     }
 
@@ -184,9 +194,12 @@ public class CheckTaskGroupOwnershipOperation extends Operation
         if (size < 0 || size > MAX_GROUPS) {
             throw new IOException("Invalid ownership check batch size: " + size);
         }
-        List<TaskGroupLocation> groups = new ArrayList<>(size);
+        List<OwnershipClaim> groups = new ArrayList<>(size);
         for (int i = 0; i < size; i++) {
-            groups.add(new TaskGroupLocation(in.readLong(), in.readInt(), in.readLong()));
+            groups.add(
+                    new OwnershipClaim(
+                            new TaskGroupLocation(in.readLong(), in.readInt(), in.readLong()),
+                            in.readString()));
         }
         this.taskGroups = groups;
     }
