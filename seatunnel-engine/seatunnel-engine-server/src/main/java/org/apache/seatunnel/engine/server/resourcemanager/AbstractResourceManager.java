@@ -138,13 +138,8 @@ public abstract class AbstractResourceManager implements ResourceManager {
                                                 .thenAccept(
                                                         p -> {
                                                             if (p != null) {
-                                                                registerWorker.put(
-                                                                        node, (WorkerProfile) p);
-                                                                log.info(
-                                                                        "received new worker register: "
-                                                                                + ((WorkerProfile)
-                                                                                                p)
-                                                                                        .getAddress());
+                                                                publishWorkerProfile(
+                                                                        (WorkerProfile) p);
                                                             }
                                                         }))
                         .collect(Collectors.toList());
@@ -212,10 +207,12 @@ public abstract class AbstractResourceManager implements ResourceManager {
         try {
             WorkerProfile profile =
                     (WorkerProfile) sendToMember(new SyncWorkerProfileOperation(), worker).join();
-            if (profile != null) {
-                heartbeat(profile);
+            if (profile == null) {
+                return null;
             }
-            return profile;
+            heartbeat(profile);
+            // The RPC may have raced a newer heartbeat or a same-address replacement.
+            return registerWorker.get(worker);
         } catch (Exception e) {
             log.warn("Failed to sync live worker profile from {}: {}", worker, e.getMessage());
             return null;
@@ -260,8 +257,19 @@ public abstract class AbstractResourceManager implements ResourceManager {
                         + "Node Address: "
                         + event.getMember().getAddress());
         Address workerAddress = event.getMember().getAddress();
-        registerWorker.remove(workerAddress);
-        releaseFixedSlotReservationsForWorker(workerAddress);
+        // A delayed removal must not evict a replacement already registered at this address.
+        WorkerProfile remaining =
+                registerWorker.computeIfPresent(
+                        workerAddress,
+                        (address, current) ->
+                                current.supportsProcessAdmission()
+                                                && !current.isProcessSnapshotOf(
+                                                        event.getMember().getUuid())
+                                        ? current
+                                        : null);
+        if (remaining == null) {
+            releaseFixedSlotReservationsForWorker(workerAddress);
+        }
     }
 
     @Override
@@ -420,6 +428,9 @@ public abstract class AbstractResourceManager implements ResourceManager {
                 registerWorker.computeIfPresent(
                         snapshot.getAddress(),
                         (address, current) -> {
+                            if (!acceptsProcessSnapshot(snapshot)) {
+                                return current;
+                            }
                             if (snapshot.supportsProcessAdmission()) {
                                 // A retried request can return the same allocation with a newer
                                 // snapshot.
@@ -444,25 +455,54 @@ public abstract class AbstractResourceManager implements ResourceManager {
 
     @Override
     public void heartbeat(WorkerProfile workerProfile) {
-        if (!registerWorker.containsKey(workerProfile.getAddress())) {
-            log.info("received new worker register: " + workerProfile.getAddress());
-            sendToMember(new ResetResourceOperation(), workerProfile.getAddress()).join();
-            registerWorker.put(workerProfile.getAddress(), workerProfile);
-        } else {
-            log.debug("received worker heartbeat from: " + workerProfile.getAddress());
-            // Do not let an earlier heartbeat regress a newer slot-reply snapshot from the same
-            // worker incarnation while still applying any periodic system load measurement.
-            registerWorker.compute(
-                    workerProfile.getAddress(),
-                    (address, current) ->
-                            current != null
-                                            && workerProfile.supportsProcessAdmission()
-                                            && current.isNewerProcessSnapshotThan(workerProfile)
-                                    ? current
-                                    : workerProfile);
+        Address address = workerProfile.getAddress();
+        if (!registerWorker.containsKey(address)) {
+            if (!acceptsProcessSnapshot(workerProfile)) {
+                return;
+            }
+            log.info("received new worker register: {}", address);
+            sendToMember(new ResetResourceOperation(), address).join();
         }
+        publishWorkerProfile(workerProfile);
+    }
 
-        this.updateWorkerLoad(workerProfile);
+    /**
+     * Check membership inside the address update, including after a blocking registration RPC.
+     * Sequence numbers order only snapshots from the same live member.
+     */
+    private void publishWorkerProfile(WorkerProfile snapshot) {
+        registerWorker.compute(
+                snapshot.getAddress(),
+                (address, current) -> {
+                    if (!acceptsProcessSnapshot(snapshot)) {
+                        return current;
+                    }
+                    updateWorkerLoad(snapshot);
+                    return current != null && current.isNewerProcessSnapshotThan(snapshot)
+                            ? current
+                            : snapshot;
+                });
+    }
+
+    /**
+     * Fence process capacity by member lifetime. Thread-only clusters retain address-based
+     * admission. A legacy reply cannot replace a live process worker, but a genuine restart into
+     * thread mode must be able to replace the departed process worker.
+     */
+    boolean acceptsProcessSnapshot(WorkerProfile snapshot) {
+        WorkerProfile current = registerWorker.get(snapshot.getAddress());
+        if (nodeEngine == null
+                || (!snapshot.supportsProcessAdmission()
+                        && (current == null || !current.supportsProcessAdmission()))) {
+            return true;
+        }
+        Member live = nodeEngine.getClusterService().getMember(snapshot.getAddress());
+        if (live == null) {
+            return false;
+        }
+        return snapshot.supportsProcessAdmission()
+                ? snapshot.isProcessSnapshotOf(live.getUuid())
+                : !current.isProcessSnapshotOf(live.getUuid());
     }
 
     /** Update worker load info. */

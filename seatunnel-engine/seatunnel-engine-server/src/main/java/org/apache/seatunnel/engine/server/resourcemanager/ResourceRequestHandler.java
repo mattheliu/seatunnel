@@ -290,7 +290,11 @@ public class ResourceRequestHandler {
         }
         for (Address address : new ArrayList<>(registerWorker.keySet())) {
             WorkerProfile fresh = resourceManager.syncLiveWorkerProfile(address);
-            if (fresh != null) {
+            // The manager already published into the shared map. Only a tag-filtered copy
+            // needs a local update, and it must not republish discarded process capacity.
+            if (registerWorker != resourceManager.getRegisterWorker()
+                    && fresh != null
+                    && resourceManager.acceptsProcessSnapshot(fresh)) {
                 registerWorker.put(address, fresh);
             }
         }
@@ -391,6 +395,19 @@ public class ResourceRequestHandler {
                                                 elapsedMillis);
                                         throw new RuntimeException(error);
                                     } else {
+                                        // Apply the worker snapshot before dropping the lease so a
+                                        // concurrent handler observes the assignment first.
+                                        resourceManager.acceptSlotReply(
+                                                slotAndWorkerProfile.getWorkerProfile(),
+                                                slotAndWorkerProfile.getSlotProfile());
+                                        // A reply from the old process cannot satisfy this request,
+                                        // even if its address now belongs to a live replacement.
+                                        if (!resourceManager.acceptsProcessSnapshot(
+                                                slotAndWorkerProfile.getWorkerProfile())) {
+                                            resourceManager.recordRequestSlotOperationNoSlot(
+                                                    elapsedMillis);
+                                            return;
+                                        }
                                         if (slotAndWorkerProfile.getSlotProfile() == null) {
                                             resourceManager.recordRequestSlotOperationNoSlot(
                                                     elapsedMillis);
@@ -398,11 +415,6 @@ public class ResourceRequestHandler {
                                             resourceManager.recordRequestSlotOperationSuccess(
                                                     elapsedMillis);
                                         }
-                                        // Apply the worker snapshot before dropping the lease so a
-                                        // concurrent handler observes the assignment first.
-                                        resourceManager.acceptSlotReply(
-                                                slotAndWorkerProfile.getWorkerProfile(),
-                                                slotAndWorkerProfile.getSlotProfile());
                                     }
                                 } finally {
                                     releaseReservation.run();

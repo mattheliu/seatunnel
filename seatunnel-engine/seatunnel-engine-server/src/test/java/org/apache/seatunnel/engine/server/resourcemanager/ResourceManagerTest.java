@@ -32,6 +32,7 @@ import org.apache.seatunnel.engine.server.resourcemanager.resource.ResourceID;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.ResourceProfile;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
 import org.apache.seatunnel.engine.server.resourcemanager.worker.WorkerProfile;
+import org.apache.seatunnel.engine.server.service.slot.SlotAndWorkerProfile;
 import org.apache.seatunnel.engine.server.telemetry.metrics.entity.RequestSlotOperationStats;
 
 import org.junit.jupiter.api.Assertions;
@@ -42,6 +43,7 @@ import org.mockito.ArgumentCaptor;
 import com.hazelcast.cluster.Address;
 import com.hazelcast.internal.services.MembershipServiceEvent;
 import com.hazelcast.spi.impl.NodeEngine;
+import com.hazelcast.spi.impl.operationservice.Operation;
 
 import java.io.IOException;
 import java.net.UnknownHostException;
@@ -50,11 +52,13 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -248,6 +252,59 @@ public class ResourceManagerTest extends AbstractSeaTunnelServerTest<ResourceMan
                 manager.close();
             }
             verify(driver, times(1)).close();
+        }
+    }
+
+    @Test
+    void staleSlotReplyAndRemovalCannotReplaceCurrentWorker() throws Exception {
+        Address address = nodeEngine.getThisAddress();
+        UUID oldId = UUID.randomUUID();
+        WorkerProfile old = new WorkerProfile(address);
+        old.setProcessCapacity(2, Collections.emptySet(), Collections.emptySet(), null);
+        old.recordProcessUsage(0, 0, oldId.toString(), 100, 0);
+        WorkerProfile current = new WorkerProfile(address);
+        current.setProcessCapacity(1, Collections.emptySet(), Collections.emptySet(), null);
+        current.recordProcessUsage(0, 0, nodeEngine.getLocalMember().getUuid().toString(), 1, 0);
+        current.setDynamicSlot(true);
+        current.setUnassignedSlots(new SlotProfile[0]);
+        SlotProfile grant = new SlotProfile(address, 1, new ResourceProfile(), "current");
+        AtomicInteger requests = new AtomicInteger();
+        StandaloneResourceManager manager =
+                new StandaloneResourceManager(nodeEngine, new EngineConfig()) {
+                    @Override
+                    protected <E> CompletableFuture<E> sendToMember(
+                            Operation operation, Address worker) {
+                        SlotAndWorkerProfile reply =
+                                requests.getAndIncrement() == 0
+                                        ? new SlotAndWorkerProfile(
+                                                old,
+                                                new SlotProfile(
+                                                        address, 1, new ResourceProfile(), "old"))
+                                        : new SlotAndWorkerProfile(current, grant);
+                        return CompletableFuture.completedFuture((E) reply);
+                    }
+                };
+        manager.registerWorker.put(address, current);
+        MembershipServiceEvent event = mock(MembershipServiceEvent.class, RETURNS_DEEP_STUBS);
+        when(event.getMember().getAddress()).thenReturn(address);
+        when(event.getMember().getUuid()).thenReturn(oldId);
+        try {
+            Assertions.assertSame(
+                    grant,
+                    manager.applyResource(jobId, new ResourceProfile(), Collections.emptyMap())
+                            .get(5, TimeUnit.SECONDS));
+            Assertions.assertEquals(2, requests.get());
+            Assertions.assertSame(current, manager.registerWorker.get(address));
+            manager.memberRemoved(event);
+            Assertions.assertSame(current, manager.registerWorker.get(address));
+            WorkerProfile legacy = new WorkerProfile(address);
+            manager.heartbeat(legacy);
+            Assertions.assertSame(current, manager.registerWorker.get(address));
+            manager.registerWorker.put(address, old);
+            manager.heartbeat(legacy);
+            Assertions.assertSame(legacy, manager.registerWorker.get(address));
+        } finally {
+            manager.close();
         }
     }
 

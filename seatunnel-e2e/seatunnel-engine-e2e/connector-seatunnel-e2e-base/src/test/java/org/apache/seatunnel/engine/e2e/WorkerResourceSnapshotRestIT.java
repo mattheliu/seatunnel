@@ -28,11 +28,16 @@ import org.apache.seatunnel.engine.common.config.SeaTunnelConfig;
 import org.apache.seatunnel.engine.common.config.server.ScheduleStrategy;
 import org.apache.seatunnel.engine.common.exception.SeaTunnelEngineException;
 import org.apache.seatunnel.engine.common.job.JobStatus;
+import org.apache.seatunnel.engine.common.utils.concurrent.CompletableFuture;
 import org.apache.seatunnel.engine.server.CoordinatorService;
 import org.apache.seatunnel.engine.server.SeaTunnelServer;
 import org.apache.seatunnel.engine.server.SeaTunnelServerStarter;
+import org.apache.seatunnel.engine.server.resourcemanager.ResourceManager;
 import org.apache.seatunnel.engine.server.resourcemanager.opeartion.RequestSlotOperation;
+import org.apache.seatunnel.engine.server.resourcemanager.opeartion.WorkerHeartbeatOperation;
 import org.apache.seatunnel.engine.server.resourcemanager.resource.ResourceProfile;
+import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
+import org.apache.seatunnel.engine.server.resourcemanager.worker.WorkerProfile;
 import org.apache.seatunnel.engine.server.rest.RestConstant;
 import org.apache.seatunnel.engine.server.service.slot.SlotAndWorkerProfile;
 import org.apache.seatunnel.engine.server.service.slot.WrongTargetSlotException;
@@ -43,6 +48,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import com.hazelcast.client.config.ClientConfig;
+import com.hazelcast.cluster.Address;
+import com.hazelcast.cluster.Member;
 import com.hazelcast.instance.impl.HazelcastInstanceImpl;
 import com.hazelcast.internal.json.Json;
 import com.hazelcast.internal.json.JsonObject;
@@ -149,6 +156,114 @@ public class WorkerResourceSnapshotRestIT {
      * ms activation waits before it answers; the deadline must cover that without hiding a hang.
      */
     private static final int DEGRADED_PROBE_TIMEOUT_MILLIS = 6000;
+
+    /**
+     * Replay an actual inbound heartbeat after a smaller worker takes over the same address. Read
+     * the registry immediately so a subsequent healthy heartbeat cannot hide a regression.
+     */
+    @Test
+    public void delayedHeartbeatCannotReopenSlotsAfterWorkerRestart() throws Exception {
+        String cluster = TestUtils.getClusterName("DelayedWorkerHeartbeat");
+        int port = getAvailablePort();
+        SeaTunnelConfig masterConfig = buildNodeConfig(cluster, port);
+        CompletableFuture<WorkerHeartbeatOperation> received = new CompletableFuture<>();
+        masterConfig
+                .getHazelcastConfig()
+                .setManagedContext(
+                        object -> {
+                            if (object instanceof WorkerHeartbeatOperation) {
+                                received.complete((WorkerHeartbeatOperation) object);
+                            }
+                            return object;
+                        });
+        HazelcastInstanceImpl master = null;
+        HazelcastInstanceImpl worker = null;
+        try {
+            master = SeaTunnelServerStarter.createMasterHazelcastInstance(masterConfig);
+            awaitJetty(port);
+            SeaTunnelConfig config = buildNodeConfig(cluster, getAvailablePort());
+            config.getEngineConfig().setJobProcessLimit(2);
+            config.getEngineConfig().getSlotServiceConfig().setSlotNum(4);
+            worker = SeaTunnelServerStarter.createWorkerHazelcastInstance(config);
+            Member old = worker.getCluster().getLocalMember();
+            Address address = old.getAddress();
+            awaitView(port, address.toString(), 4, 4, 0, Collections.emptyList());
+            WorkerHeartbeatOperation delayed = received.get(30, TimeUnit.SECONDS);
+            Awaitility.await()
+                    .atMost(30, TimeUnit.SECONDS)
+                    .until(() -> old.getUuid().equals(delayed.getCallerUuid()));
+            SeaTunnelServer server =
+                    master.node.getNodeEngine().getService(SeaTunnelServer.SERVICE_NAME);
+            ResourceManager manager = server.getCoordinatorService().getResourceManager();
+            worker.shutdown();
+            Awaitility.await()
+                    .atMost(30, TimeUnit.SECONDS)
+                    .until(() -> !manager.getRegisterWorker().containsKey(address));
+
+            SeaTunnelConfig replacement = buildNodeConfig(cluster, getAvailablePort());
+            replacement
+                    .getHazelcastConfig()
+                    .getNetworkConfig()
+                    .setPort(address.getPort())
+                    .setPortAutoIncrement(false);
+            replacement
+                    .getHazelcastConfig()
+                    .getNetworkConfig()
+                    .getJoin()
+                    .getTcpIpConfig()
+                    .setMembers(
+                            Collections.singletonList(
+                                    "localhost:"
+                                            + master.getCluster()
+                                                    .getLocalMember()
+                                                    .getAddress()
+                                                    .getPort()));
+            replacement.getEngineConfig().setJobProcessLimit(1);
+            replacement.getEngineConfig().getSlotServiceConfig().setSlotNum(2);
+            worker = SeaTunnelServerStarter.createWorkerHazelcastInstance(replacement);
+            Member current = worker.getCluster().getLocalMember();
+            Assertions.assertEquals(address, current.getAddress());
+            Assertions.assertNotEquals(old.getUuid(), current.getUuid());
+            awaitView(port, address.toString(), 2, 2, 0, Collections.emptyList());
+            SlotAndWorkerProfile grant =
+                    NodeEngineUtil.<SlotAndWorkerProfile>sendOperationToMemberNode(
+                                    master.node.getNodeEngine(),
+                                    new RequestSlotOperation(91L, new ResourceProfile(), "grant"),
+                                    address)
+                            .get(30, TimeUnit.SECONDS);
+            Assertions.assertNotNull(grant.getSlotProfile());
+            awaitView(port, address.toString(), 2, 1, 1, Collections.singletonList(91L));
+
+            delayed.run();
+            WorkerProfile observed = manager.getRegisterWorker().get(address);
+            log.info(
+                    "Rejoined {} from {} to {}, after delayed heartbeat: {}, free slots: {}",
+                    address,
+                    old.getUuid(),
+                    current.getUuid(),
+                    observed.processSummary(),
+                    observed.getUnassignedSlots().length);
+            Assertions.assertEquals(
+                    current.getUuid().toString(), observed.processSummary().get("workerId"));
+            Assertions.assertEquals(1, observed.getUnassignedSlots().length);
+            Assertions.assertArrayEquals(
+                    new SlotProfile[] {grant.getSlotProfile()}, observed.getAssignedSlots());
+            Assertions.assertFalse(observed.accepts(92L));
+            manager.releaseResource(91L, grant.getSlotProfile()).get(30, TimeUnit.SECONDS);
+            awaitView(port, address.toString(), 2, 2, 0, Collections.emptyList());
+            Assertions.assertTrue(manager.getRegisterWorker().get(address).accepts(92L));
+            worker.shutdown();
+            worker = null;
+            Awaitility.await()
+                    .atMost(30, TimeUnit.SECONDS)
+                    .until(() -> !manager.getRegisterWorker().containsKey(address));
+            delayed.run();
+            Assertions.assertFalse(manager.getRegisterWorker().containsKey(address));
+        } finally {
+            shutdown(worker);
+            shutdown(master);
+        }
+    }
 
     /**
      * Exercise the process allocation wire type across real members. A worker with an unused fixed

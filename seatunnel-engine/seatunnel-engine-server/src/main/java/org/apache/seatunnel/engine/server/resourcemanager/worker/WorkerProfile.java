@@ -35,6 +35,7 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Used to describe the status of the current Worker, including address and resource assign status
@@ -136,6 +137,13 @@ public class WorkerProfile implements IdentifiedDataSerializable {
         }
         admission.put(RESERVED, Integer.toString(reserved));
         admission.put(REJECTED, Long.toString(rejected));
+    }
+
+    /** A process-capacity snapshot is valid only for the member that produced it. */
+    public boolean isProcessSnapshotOf(UUID memberId) {
+        return admission != null
+                && memberId != null
+                && memberId.toString().equals(admission.get(INSTANCE));
     }
 
     /** Sequence numbers are comparable only within the same worker incarnation. */
