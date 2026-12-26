@@ -773,7 +773,10 @@ Use this mode only for testing. Each direction of the local control channel allo
 acknowledgements, and `8` reserved for lease and control commands) with independent outbound
 byte budgets (`32 MiB` for ordinary requests, `64 MiB` for checkpoint payloads up to the
 `64 MiB` maximum single-frame size, and `64 MiB` for lease, control, and reply frames) and
-a `60`-second request timeout. For a capacity of N job JVMs, allow for up to N × 320 MiB
+a `60`-second request timeout. Each request counts against its byte budget until the peer
+replies. Nested requests in the same direction share that budget.
+Checkpoint requests can wait up to five seconds for available bytes.
+For a capacity of N job JVMs, allow for up to N × 320 MiB
 of worst-case queued IPC payloads across both directions and N × 256 pending parent requests,
 excluding serialization overhead, handler memory and thread stacks. Exceeding an individual
 request's byte limit or class byte budget fails only that request while keeping the channel

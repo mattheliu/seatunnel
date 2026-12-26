@@ -133,6 +133,7 @@ import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -1096,6 +1097,57 @@ class JobProcessLifecycleRegressionTest extends AbstractSeaTunnelServerTest {
         }
     }
 
+    /** A flushed checkpoint still occupies the peer's buffer until its master RPC finishes. */
+    @Test
+    @Timeout(30)
+    void slowCheckpointHandlerRetainsBytesButDoesNotDisconnectLease() throws Exception {
+        InternalSerializationService serializer =
+                (InternalSerializationService) nodeEngine.getSerializationService();
+        CountDownLatch received = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean disconnected = new AtomicBoolean();
+        try (PipedInputStream requests = new PipedInputStream(256 * 1024);
+                PipedInputStream replies = new PipedInputStream();
+                PipedOutputStream upload = new PipedOutputStream(requests);
+                PipedOutputStream download = new PipedOutputStream(replies);
+                JobProcessChannel worker =
+                        new JobProcessChannel(
+                                serializer, requests, download, e -> disconnected.set(true));
+                JobProcessChannel child =
+                        new JobProcessChannel(
+                                serializer, replies, upload, e -> disconnected.set(true))) {
+            worker.start(
+                    (command, data) -> {
+                        if (JobProcessChannel.CHECKPOINT_MASTER.equals(command)) {
+                            received.countDown();
+                            return release.await(20, TimeUnit.SECONDS);
+                        }
+                        return true;
+                    });
+            child.start((command, data) -> null);
+            byte[] state = new byte[JobProcessChannel.MAX_CHECKPOINT_BYTES / 2 + 1];
+            CompletableFuture<Boolean> first =
+                    child.request(JobProcessChannel.CHECKPOINT_MASTER, state);
+            assertTrue(received.await(5, TimeUnit.SECONDS));
+            CompletableFuture<Boolean> second =
+                    child.request(JobProcessChannel.CHECKPOINT_MASTER, state);
+            assertTrue(
+                    assertThrows(ExecutionException.class, () -> second.get(5, TimeUnit.SECONDS))
+                                    .getCause()
+                            instanceof IOException);
+            assertEquals(Boolean.TRUE, child.request("lease").get(5, TimeUnit.SECONDS));
+            release.countDown();
+            assertTrue(first.get(5, TimeUnit.SECONDS));
+            assertEquals(
+                    Boolean.TRUE,
+                    child.request(JobProcessChannel.CHECKPOINT_MASTER, state)
+                            .get(5, TimeUnit.SECONDS));
+            assertFalse(disconnected.get());
+        } finally {
+            release.countDown();
+        }
+    }
+
     @Test
     @Timeout(30)
     void largeCheckpointLeaseAndRepliesProgressWhenOrdinaryBytesAreSaturated() throws Exception {
@@ -1185,12 +1237,19 @@ class JobProcessLifecycleRegressionTest extends AbstractSeaTunnelServerTest {
             assertEquals(checkpointState.length, checkpointAck.get(15, TimeUnit.SECONDS));
             assertEquals(Boolean.TRUE, leaseRenew.get(15, TimeUnit.SECONDS));
             assertEquals("pong", peerReply.get(15, TimeUnit.SECONDS));
+            // The lease passed all eight frames in the pipe, but their handlers still own the
+            // bytes. Cancelling a caller's future must not free remote capacity either.
+            assertTrue(ordinary.remove(0).cancel(false));
+            assertTrue(child.request("member", new byte[1024 * 1024]).isCompletedExceptionally());
             assertFalse(disconnected.get());
             assertEquals(Boolean.TRUE, child.request("lease").get(5, TimeUnit.SECONDS));
             releaseOrdinary.countDown();
             for (CompletableFuture<Integer> req : ordinary) {
                 assertEquals(ordinaryChunk.length, req.get(15, TimeUnit.SECONDS));
             }
+            assertEquals(
+                    ordinaryChunk.length,
+                    child.request("member", ordinaryChunk).get(5, TimeUnit.SECONDS));
             assertFalse(disconnected.get());
         } finally {
             releaseOrdinary.countDown();

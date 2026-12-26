@@ -279,7 +279,7 @@ final class JobProcessChannel implements AutoCloseable {
             future.completeExceptionally(
                     new IOException("Job channel closed or overloaded: " + command));
         } else {
-            sendRequest(id, command, trafficClass, future, args);
+            future = sendRequest(id, command, trafficClass, future, args);
         }
         return (CompletableFuture<T>) (CompletableFuture<?>) future;
     }
@@ -449,7 +449,7 @@ final class JobProcessChannel implements AutoCloseable {
      * traffic. Exceeding a class's byte budget fails only that request while keeping the channel
      * open.
      */
-    private void sendRequest(
+    private CompletableFuture<Object> sendRequest(
             long id,
             String command,
             TrafficClass trafficClass,
@@ -464,24 +464,31 @@ final class JobProcessChannel implements AutoCloseable {
             future.completeExceptionally(
                     new IOException(
                             "Job channel outbound byte budget saturated: " + command, saturated));
-            return;
+            return future;
         } catch (IllegalStateException oversized) {
             future.completeExceptionally(
                     new IOException(
                             "Job IPC frame exceeds " + maxBytes + "-byte limit: " + command,
                             oversized));
-            return;
+            return future;
         } catch (Exception e) {
             future.completeExceptionally(
                     new IOException("Failed to serialize job IPC request: " + command, e));
-            return;
+            return future;
         }
         if (closed.get()) {
             budget.release(frame.size());
             future.completeExceptionally(new IOException("Job channel closed: " + command));
-            return;
+            return future;
         }
-        enqueueFrame(frame, budget, future);
+        // Flushing the pipe does not free the peer's handler buffer. Keep the charge until
+        // the peer replies, even if the caller cancels its view of the request. Capture only
+        // the size here so the writer can discard the serialized frame immediately.
+        int size = frame.size();
+        CompletableFuture<Object> result =
+                future.whenComplete((value, error) -> budget.release(size));
+        enqueueFrame(frame, future);
+        return result;
     }
 
     /** Enqueue a peer reply on the dedicated priority byte pool so requests never starve it. */
@@ -500,11 +507,10 @@ final class JobProcessChannel implements AutoCloseable {
             fail(e);
             return;
         }
-        enqueueFrame(frame, priorityOutboundBytes, null);
+        enqueueFrame(frame, null);
     }
 
-    private void enqueueFrame(
-            Frame frame, Semaphore budget, CompletableFuture<Object> requestFuture) {
+    private void enqueueFrame(Frame frame, CompletableFuture<Object> requestFuture) {
         int size = frame.size();
         try {
             writer.execute(
@@ -516,12 +522,16 @@ final class JobProcessChannel implements AutoCloseable {
                         } catch (IOException e) {
                             fail(e);
                         } finally {
-                            budget.release(size);
+                            // Replies have no acknowledgement of their own.
+                            if (requestFuture == null) {
+                                priorityOutboundBytes.release(size);
+                            }
                         }
                     });
         } catch (RejectedExecutionException closedWriter) {
-            budget.release(size);
-            if (requestFuture != null) {
+            if (requestFuture == null) {
+                priorityOutboundBytes.release(size);
+            } else {
                 requestFuture.completeExceptionally(
                         new IOException("Job channel closed", closedWriter));
             }
@@ -563,12 +573,16 @@ final class JobProcessChannel implements AutoCloseable {
                         pool.execute(
                                 () -> {
                                     try {
-                                        Object result = handler.handle(command, data);
+                                        Object result;
+                                        try {
+                                            result = handler.handle(command, data);
+                                        } finally {
+                                            // A reply allows the sender to reuse these bytes.
+                                            inboundBytes.release(length);
+                                        }
                                         sendReply(id, RESPONSE, result);
                                     } catch (Exception e) {
                                         sendReply(id, FAILURE, e.toString());
-                                    } finally {
-                                        inboundBytes.release(length);
                                     }
                                 });
                     } catch (RejectedExecutionException busy) {
