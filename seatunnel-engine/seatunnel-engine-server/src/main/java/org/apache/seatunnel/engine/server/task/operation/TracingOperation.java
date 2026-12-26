@@ -18,8 +18,8 @@
 package org.apache.seatunnel.engine.server.task.operation;
 
 import org.apache.seatunnel.api.tracing.MDCContext;
-import org.apache.seatunnel.engine.server.SeaTunnelServer;
 import org.apache.seatunnel.engine.server.execution.TaskLocation;
+import org.apache.seatunnel.engine.server.execution.TaskServices;
 
 import com.hazelcast.nio.ObjectDataInput;
 import com.hazelcast.nio.ObjectDataOutput;
@@ -43,8 +43,8 @@ public abstract class TracingOperation extends Operation {
         try (MDCContext ignored = context.activate()) {
             TaskLocation target = workerTarget();
             if (target != null && getNodeEngine() != null) {
-                SeaTunnelServer server = getService();
-                if (server.getTaskExecutionService().forwardToJobProcess(target, this)) {
+                TaskServices services = getService();
+                if (services.getTaskExecutionService().forwardToJobProcess(target, this)) {
                     return;
                 }
             }

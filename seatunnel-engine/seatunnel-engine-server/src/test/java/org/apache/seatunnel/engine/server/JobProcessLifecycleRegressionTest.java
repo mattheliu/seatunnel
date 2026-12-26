@@ -20,6 +20,7 @@ package org.apache.seatunnel.engine.server;
 import org.apache.seatunnel.api.common.JobContext;
 import org.apache.seatunnel.api.common.metrics.JobMetrics;
 import org.apache.seatunnel.api.common.metrics.Measurement;
+import org.apache.seatunnel.api.source.SourceEvent;
 import org.apache.seatunnel.common.constants.JobMode;
 import org.apache.seatunnel.common.utils.ReflectionUtils;
 import org.apache.seatunnel.engine.common.Constant;
@@ -36,8 +37,12 @@ import org.apache.seatunnel.engine.core.dag.logical.LogicalDag;
 import org.apache.seatunnel.engine.core.job.JobImmutableInformation;
 import org.apache.seatunnel.engine.core.job.JobInfo;
 import org.apache.seatunnel.engine.server.checkpoint.CheckpointBarrier;
+import org.apache.seatunnel.engine.server.checkpoint.operation.CheckpointBarrierTriggerOperation;
+import org.apache.seatunnel.engine.server.checkpoint.operation.CheckpointEndOperation;
 import org.apache.seatunnel.engine.server.checkpoint.operation.CheckpointErrorReportOperation;
 import org.apache.seatunnel.engine.server.checkpoint.operation.CheckpointFinishedOperation;
+import org.apache.seatunnel.engine.server.checkpoint.operation.NotifyTaskRestoreOperation;
+import org.apache.seatunnel.engine.server.checkpoint.operation.NotifyTaskStartOperation;
 import org.apache.seatunnel.engine.server.checkpoint.operation.TaskAcknowledgeOperation;
 import org.apache.seatunnel.engine.server.checkpoint.operation.TaskReportStatusOperation;
 import org.apache.seatunnel.engine.server.checkpoint.operation.TriggerSchemaChangeAfterCheckpointOperation;
@@ -50,6 +55,7 @@ import org.apache.seatunnel.engine.server.dag.physical.PlanUtils;
 import org.apache.seatunnel.engine.server.exception.JobProcessBusyException;
 import org.apache.seatunnel.engine.server.execution.ExecutionState;
 import org.apache.seatunnel.engine.server.execution.ProgressState;
+import org.apache.seatunnel.engine.server.execution.Task;
 import org.apache.seatunnel.engine.server.execution.TaskDeployState;
 import org.apache.seatunnel.engine.server.execution.TaskExecutionContext;
 import org.apache.seatunnel.engine.server.execution.TaskExecutionState;
@@ -57,6 +63,7 @@ import org.apache.seatunnel.engine.server.execution.TaskGateway;
 import org.apache.seatunnel.engine.server.execution.TaskGroupLocation;
 import org.apache.seatunnel.engine.server.execution.TaskGroupType;
 import org.apache.seatunnel.engine.server.execution.TaskLocation;
+import org.apache.seatunnel.engine.server.execution.TaskServices;
 import org.apache.seatunnel.engine.server.execution.TestTask;
 import org.apache.seatunnel.engine.server.master.JobHistoryService;
 import org.apache.seatunnel.engine.server.master.JobMaster;
@@ -65,18 +72,34 @@ import org.apache.seatunnel.engine.server.resourcemanager.resource.ResourceProfi
 import org.apache.seatunnel.engine.server.resourcemanager.resource.SlotProfile;
 import org.apache.seatunnel.engine.server.resourcemanager.worker.WorkerProfile;
 import org.apache.seatunnel.engine.server.task.AbstractTask;
+import org.apache.seatunnel.engine.server.task.SinkAggregatedCommitterTask;
+import org.apache.seatunnel.engine.server.task.SourceSeaTunnelTask;
 import org.apache.seatunnel.engine.server.task.SourceSplitEnumeratorTask;
 import org.apache.seatunnel.engine.server.task.TaskGroupImmutableInformation;
 import org.apache.seatunnel.engine.server.task.operation.GetTaskGroupAddressOperation;
+import org.apache.seatunnel.engine.server.task.operation.TracingOperation;
 import org.apache.seatunnel.engine.server.task.operation.checkpoint.BarrierFlowOperation;
+import org.apache.seatunnel.engine.server.task.operation.checkpoint.CloseRequestOperation;
+import org.apache.seatunnel.engine.server.task.operation.sink.SinkPrepareCommitOperation;
+import org.apache.seatunnel.engine.server.task.operation.sink.SinkRegisterOperation;
+import org.apache.seatunnel.engine.server.task.operation.source.AssignSplitOperation;
 import org.apache.seatunnel.engine.server.task.operation.source.CloseIdleReaderOperation;
 import org.apache.seatunnel.engine.server.task.operation.source.LastCheckpointNotifyOperation;
+import org.apache.seatunnel.engine.server.task.operation.source.RequestSplitOperation;
+import org.apache.seatunnel.engine.server.task.operation.source.RestoredSplitOperation;
+import org.apache.seatunnel.engine.server.task.operation.source.SourceEnumeratorEventOperation;
+import org.apache.seatunnel.engine.server.task.operation.source.SourceNoMoreElementOperation;
+import org.apache.seatunnel.engine.server.task.operation.source.SourceReaderEventOperation;
+import org.apache.seatunnel.engine.server.task.operation.source.SourceRegisterOperation;
 import org.apache.seatunnel.engine.server.task.statemachine.SeaTunnelTaskState;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.platform.commons.support.ReflectionSupport;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -92,6 +115,7 @@ import java.io.IOException;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.lang.management.ManagementFactory;
+import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -102,6 +126,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -112,6 +137,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static java.util.Collections.emptySet;
 import static org.apache.seatunnel.api.common.metrics.MetricNames.SINK_WRITE_COUNT;
@@ -231,6 +257,193 @@ class JobProcessLifecycleRegressionTest extends AbstractSeaTunnelServerTest {
         public void notifyCheckpointComplete(long checkpointId) {
             context.errorCounters().addAndGet(probeKey(jobId, "cp-" + checkpointId), 1L);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(40)
+    void startupFailureReapsChildAndUnblocksBothGroups(boolean registered) throws Exception {
+        long job = 74004L;
+        EngineConfig config = new EngineConfig();
+        config.setJobProcessLimit(1);
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch proceed = new CountDownLatch(1);
+        AtomicReference<Process> child = new AtomicReference<>();
+        JobProcessManager.LaunchHook hook =
+                new JobProcessManager.LaunchHook() {
+                    @Override
+                    public void beforeLaunch(long id) throws IOException {
+                        started.countDown();
+                        try {
+                            if (!proceed.await(15, TimeUnit.SECONDS)) {
+                                throw new IOException("second group did not join");
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException(e);
+                        }
+                    }
+
+                    @Override
+                    public void afterLaunch(Process process) throws IOException {
+                        child.set(process);
+                        if (!registered) {
+                            throw new IOException("injected assembly failure");
+                        }
+                    }
+
+                    @Override
+                    public void beforeReaderStart(Process process) {
+                        throw new IllegalStateException("injected reader failure");
+                    }
+                };
+        TaskExecutionService owner = Mockito.mock(TaskExecutionService.class);
+        Mockito.when(owner.getNodeEngine())
+                .thenReturn(server.getTaskExecutionService().getNodeEngine());
+        var pool = Executors.newFixedThreadPool(2);
+        try (JobProcessManager manager =
+                new JobProcessManager(
+                        owner,
+                        config,
+                        Mockito.mock(EngineStateStores.class),
+                        CompletableFuture.EXECUTOR,
+                        null,
+                        hook)) {
+            TaskGroupLocation a = new TaskGroupLocation(job, 1, 1L);
+            TaskGroupLocation b = new TaskGroupLocation(job, 1, 2L);
+            var first = singleTaskInfo(job, 1L, a, new IdleFinishingTask(job, 1L));
+            var second = singleTaskInfo(job, 2L, b, new IdleFinishingTask(job, 2L));
+            Future<TaskDeployState> left = pool.submit(() -> manager.deploy(first, null));
+            assertTrue(started.await(10, TimeUnit.SECONDS));
+            Future<TaskDeployState> right = pool.submit(() -> manager.deploy(second, null));
+            await().atMost(10, TimeUnit.SECONDS).until(() -> manager.active(b));
+            assertFalse(manager.reserve(job + 1, "too-early"));
+            proceed.countDown();
+            for (Future<TaskDeployState> future : List.of(left, right)) {
+                TaskDeployState result = future.get(10, TimeUnit.SECONDS);
+                assertFalse(result.isSuccess());
+                assertTrue(
+                        result.getThrowableMsg()
+                                .contains(registered ? "injected reader" : "injected assembly"),
+                        result.getThrowableMsg());
+            }
+            assertTrue(child.get().waitFor(5, TimeUnit.SECONDS));
+            await().atMost(5, TimeUnit.SECONDS)
+                    .until(() -> manager.reserve(job + 1, "replacement"));
+            assertFalse(manager.active(a));
+            assertFalse(manager.active(b));
+            Mockito.verify(owner, Mockito.never())
+                    .notifyTaskStatusToMaster(Mockito.any(), Mockito.any());
+        } finally {
+            proceed.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void inboundOperationsUseOnlyTaskServices() throws Exception {
+        TaskLocation loc = new TaskLocation(new TaskGroupLocation(75001L, 1, 1L), 1L, 0);
+        CheckpointBarrier barrier =
+                new CheckpointBarrier(
+                        1L, 1L, CheckpointType.CHECKPOINT_TYPE, new HashSet<>(), new HashSet<>());
+        Map<TracingOperation, Class<? extends Task>> cases = new LinkedHashMap<>();
+        cases.put(new CheckpointBarrierTriggerOperation(barrier, loc), AbstractTask.class);
+        cases.put(new CheckpointEndOperation(loc, 1L, true), AbstractTask.class);
+        cases.put(new CheckpointFinishedOperation(loc, 1L, true), AbstractTask.class);
+        cases.put(new NotifyTaskRestoreOperation(loc, List.of()), AbstractTask.class);
+        cases.put(new NotifyTaskStartOperation(loc), AbstractTask.class);
+        cases.put(new BarrierFlowOperation(barrier, loc), AbstractTask.class);
+        cases.put(new CloseRequestOperation(loc), SourceSeaTunnelTask.class);
+        cases.put(new AssignSplitOperation<>(loc, List.of()), SourceSeaTunnelTask.class);
+        cases.put(new RequestSplitOperation(loc, loc), SourceSplitEnumeratorTask.class);
+        cases.put(new RestoredSplitOperation(loc, List.of(), 0), SourceSplitEnumeratorTask.class);
+        cases.put(
+                new SourceEnumeratorEventOperation(loc, loc, new TestEvent()),
+                SourceSeaTunnelTask.class);
+        cases.put(new SourceNoMoreElementOperation(loc, loc), SourceSplitEnumeratorTask.class);
+        cases.put(
+                new SourceReaderEventOperation(loc, loc, new TestEvent()),
+                SourceSplitEnumeratorTask.class);
+        cases.put(new SourceRegisterOperation(loc, loc), SourceSplitEnumeratorTask.class);
+        cases.put(new SinkRegisterOperation(loc, loc), SinkAggregatedCommitterTask.class);
+        cases.put(
+                new SinkPrepareCommitOperation<>(barrier, loc, null),
+                SinkAggregatedCommitterTask.class);
+
+        // New worker targets must provide a fixture, including inherited targets. An empty
+        // deserialization constructor cannot distinguish a master operation from an unset target.
+        Set<Class<?>> discovered = new HashSet<>();
+        for (Class<?> type :
+                ReflectionSupport.findAllClassesInClasspathRoot(
+                        TracingOperation.class
+                                .getProtectionDomain()
+                                .getCodeSource()
+                                .getLocation()
+                                .toURI(),
+                        c ->
+                                TracingOperation.class.isAssignableFrom(c)
+                                        && !Modifier.isAbstract(c.getModifiers()),
+                        name -> name.startsWith("org.apache.seatunnel.engine.server."))) {
+            Class<?> base = type;
+            while (base != TracingOperation.class) {
+                try {
+                    base.getDeclaredMethod("workerTarget");
+                    if (base != CheckpointErrorReportOperation.class) {
+                        discovered.add(type);
+                    }
+                    break;
+                } catch (NoSuchMethodException inherited) {
+                    base = base.getSuperclass();
+                }
+            }
+        }
+        assertFalse(
+                new CheckpointErrorReportOperation(loc, new IOException())
+                        .targetsJob(loc.getJobId()));
+        assertEquals(
+                cases.keySet().stream()
+                        .map(Object::getClass)
+                        .collect(java.util.stream.Collectors.toSet()),
+                discovered);
+        for (var fixture : cases.entrySet()) {
+            for (Class<? extends TaskServices> type :
+                    List.of(TaskServices.class, SeaTunnelServer.class)) {
+                verifyInboundOperation(loc, fixture.getKey(), fixture.getValue(), type);
+            }
+        }
+    }
+
+    private static final class TestEvent implements SourceEvent {}
+
+    private void verifyInboundOperation(
+            TaskLocation loc,
+            TracingOperation original,
+            Class<? extends Task> target,
+            Class<? extends TaskServices> type)
+            throws Exception {
+        var serializer = nodeEngine.getSerializationService();
+        TracingOperation operation = serializer.toObject(serializer.toData(original));
+        assertEquals(original.getClass(), operation.getClass());
+        assertTrue(operation.targetsJob(loc.getJobId()));
+        assertFalse(operation.targetsJob(loc.getJobId() + 1));
+        TaskServices services = Mockito.mock(type);
+        TaskExecutionService tasks =
+                Mockito.mock(TaskExecutionService.class, Mockito.RETURNS_DEEP_STUBS);
+        Task task = Mockito.mock(target, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(services.getTaskExecutionService()).thenReturn(tasks);
+        Mockito.doReturn(task).when(tasks).getTask(loc);
+        var context = tasks.getExecutionContext(loc.getTaskGroupLocation());
+        var group = context.getTaskGroup();
+        Mockito.doReturn(task).when(group).getTask(loc.getTaskID());
+        Mockito.doReturn(getClass().getClassLoader())
+                .when(context)
+                .getClassLoader(Mockito.anyLong());
+        operation.setService(services);
+        operation.run();
+        Mockito.verify(services, Mockito.atLeastOnce()).getTaskExecutionService();
+        AssertionError failure = new AssertionError("service unavailable");
+        Mockito.doThrow(failure).when(services).getTaskExecutionService();
+        assertEquals(failure, assertThrows(AssertionError.class, operation::run));
     }
 
     @Test

@@ -353,20 +353,39 @@ class JobSubprocessIsolationTest {
             assertNull(
                     server.getSlotService().requestSlot(103L, request, "third").getSlotProfile());
             assertFalse(server.getSlotService().getWorkerProfile().accepts(103L));
-            TaskDeployState rejected =
-                    server.getTaskExecutionService()
-                            .deployTask(
-                                    new TaskGroupImmutableInformation(
-                                            103L,
-                                            1L,
-                                            TaskGroupType.DEFAULT,
-                                            new TaskGroupLocation(103, 1, 1),
-                                            "over-capacity",
-                                            List.of(),
-                                            List.of(),
-                                            List.of()));
-            assertFalse(rejected.isSuccess());
-            assertTrue(rejected.getThrowableMsg().contains("job-process-limit"));
+            // Global pressure is checked before the process count. A busy startup may
+            // temporarily mask the count rejection, but must never admit the third job.
+            TaskGroupImmutableInformation third =
+                    new TaskGroupImmutableInformation(
+                            103L,
+                            1L,
+                            TaskGroupType.DEFAULT,
+                            new TaskGroupLocation(103, 1, 1),
+                            "over-capacity",
+                            List.of(),
+                            List.of(),
+                            List.of());
+            await().atMost(60, TimeUnit.SECONDS)
+                    .pollInterval(1, TimeUnit.SECONDS)
+                    .until(
+                            () -> {
+                                TaskDeployState rejected =
+                                        server.getTaskExecutionService().deployTask(third);
+                                assertFalse(
+                                        rejected.isSuccess(),
+                                        "Third job exceeded the worker budget");
+                                String reason = rejected.getThrowableMsg();
+                                if (reason.contains("job-process-limit")) {
+                                    return true;
+                                }
+                                assertTrue(
+                                        protect
+                                                && reason.contains("Worker ")
+                                                && reason.contains(" reached for "),
+                                        reason);
+                                log.info("Waiting for startup pressure to clear: {}", reason);
+                                return false;
+                            });
             long originalCount = sourceCount(102);
             if (cgroupRoot.isEmpty()) {
                 assertTrue(a.destroyForcibly());

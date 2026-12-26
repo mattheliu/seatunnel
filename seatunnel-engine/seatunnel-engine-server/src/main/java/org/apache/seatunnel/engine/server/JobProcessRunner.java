@@ -26,6 +26,7 @@ import org.apache.seatunnel.engine.server.checkpoint.operation.TaskAcknowledgeOp
 import org.apache.seatunnel.engine.server.common.statestore.counter.CounterStateStore;
 import org.apache.seatunnel.engine.server.execution.TaskGateway;
 import org.apache.seatunnel.engine.server.execution.TaskGroupLocation;
+import org.apache.seatunnel.engine.server.execution.TaskServices;
 import org.apache.seatunnel.engine.server.task.TaskGroupImmutableInformation;
 import org.apache.seatunnel.engine.server.task.operation.TracingOperation;
 
@@ -48,12 +49,12 @@ import java.util.concurrent.CountDownLatch;
  * Runs one job's task groups without starting a Hazelcast member. Only the parent invokes cluster
  * operations. The child's serialization service discovers the existing serializer hooks.
  */
-final class JobProcessMain implements TaskGateway, CounterStateStore<String> {
+final class JobProcessRunner implements TaskGateway, CounterStateStore<String> {
     final JobProcessChannel channel;
     private final long jobId;
     private final String leaf;
     private final TaskExecutionService tasks;
-    private final SeaTunnelServer service;
+    private final TaskServices services;
 
     /**
      * Send only settings used by task execution. Keep credentials and cluster config out of IPC.
@@ -89,7 +90,7 @@ final class JobProcessMain implements TaskGateway, CounterStateStore<String> {
         return settings;
     }
 
-    private JobProcessMain(
+    private JobProcessRunner(
             long jobId, InternalSerializationService serializer, OutputStream replies)
             throws IOException {
         this.jobId = jobId;
@@ -100,8 +101,8 @@ final class JobProcessMain implements TaskGateway, CounterStateStore<String> {
         channel = new JobProcessChannel(serializer, requests, replies, failure -> halt());
         System.setIn(InputStream.nullInputStream());
         tasks = new TaskExecutionService(this, config, serializer);
-        service =
-                new SeaTunnelServer(config) {
+        services =
+                new TaskServices() {
                     @Override
                     public TaskExecutionService getTaskExecutionService() {
                         return tasks;
@@ -130,7 +131,8 @@ final class JobProcessMain implements TaskGateway, CounterStateStore<String> {
         InternalSerializationService serializer =
                 (InternalSerializationService) new DefaultSerializationServiceBuilder().build();
         OutputStream replies = JobProcessReplies.child();
-        JobProcessMain runtime = new JobProcessMain(Long.parseLong(args[0]), serializer, replies);
+        JobProcessRunner runtime =
+                new JobProcessRunner(Long.parseLong(args[0]), serializer, replies);
         JobProcessLease.start(runtime.channel, Long.parseLong(args[1]), runtime::halt);
         runtime.channel.start(runtime::handle);
         runtime.tasks.start();
@@ -219,7 +221,7 @@ final class JobProcessMain implements TaskGateway, CounterStateStore<String> {
                 if (!operation.targetsJob(jobId)) {
                     throw new IOException("Unexpected operation for job " + jobId);
                 }
-                operation.setService(service);
+                operation.setService(services);
                 OperationAccessor.setCallerAddress(operation, input.readObject());
                 operation.run();
                 return operation.getResponse();

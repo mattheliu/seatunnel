@@ -19,10 +19,10 @@ package org.apache.seatunnel.engine.server.checkpoint.operation;
 
 import org.apache.seatunnel.common.utils.RetryUtils;
 import org.apache.seatunnel.engine.common.Constant;
-import org.apache.seatunnel.engine.server.SeaTunnelServer;
 import org.apache.seatunnel.engine.server.exception.TaskGroupContextNotFoundException;
 import org.apache.seatunnel.engine.server.execution.Task;
 import org.apache.seatunnel.engine.server.execution.TaskLocation;
+import org.apache.seatunnel.engine.server.execution.TaskServices;
 import org.apache.seatunnel.engine.server.serializable.CheckpointDataSerializerHook;
 import org.apache.seatunnel.engine.server.task.operation.TaskOperation;
 import org.apache.seatunnel.engine.server.task.record.Barrier;
@@ -71,11 +71,11 @@ public class CheckpointBarrierTriggerOperation extends TaskOperation {
 
     @Override
     public void runInternal() throws Exception {
-        SeaTunnelServer server = getService();
+        TaskServices services = getService();
         RetryUtils.retryWithException(
                 () -> {
                     Task task =
-                            server.getTaskExecutionService()
+                            services.getTaskExecutionService()
                                     .getExecutionContext(taskLocation.getTaskGroupLocation())
                                     .getTaskGroup()
                                     .getTask(taskLocation.getTaskID());
@@ -103,7 +103,8 @@ public class CheckpointBarrierTriggerOperation extends TaskOperation {
                         true,
                         exception ->
                                 exception instanceof TaskGroupContextNotFoundException
-                                        && !server.taskIsEnded(taskLocation.getTaskGroupLocation()),
+                                        && !services.taskIsEnded(
+                                                taskLocation.getTaskGroupLocation()),
                         Constant.OPERATION_RETRY_SLEEP));
     }
 }

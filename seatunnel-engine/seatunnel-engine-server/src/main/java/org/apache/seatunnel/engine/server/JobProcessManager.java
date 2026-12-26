@@ -88,8 +88,9 @@ import java.util.concurrent.TimeoutException;
  * <p>Locking and capacity invariants (all guarded by {@code synchronized (this)}):
  *
  * <ul>
- *   <li>A job ID appears in at most one of {@link #starting} or {@link #children}. Capacity
- *       includes distinct jobs with granted slots, pending launches and children awaiting cleanup.
+ *   <li>A job ID appears in at most one of {@link #pendingStarts} or {@link #jobProcesses}.
+ *       Capacity includes distinct jobs with granted slots, pending launches and processes awaiting
+ *       cleanup.
  *   <li>Blocking launch work (cgroup preparation, OS process start, pipe bootstrap, settings write,
  *       and launch-failure cleanup) always runs outside {@code synchronized (this)} so slow startup
  *       of one job never stalls lease renewals of unrelated jobs.
@@ -143,14 +144,18 @@ public final class JobProcessManager implements AutoCloseable {
     @FunctionalInterface
     interface LaunchHook {
         void beforeLaunch(long jobId) throws IOException;
+
+        default void afterLaunch(Process process) throws IOException {}
+
+        default void beforeReaderStart(Process process) {}
     }
 
-    /** Guarded by {@code this}: published live/draining children keyed by job ID. */
-    private final Map<Long, Child> children = new HashMap<>();
+    /** Guarded by {@code this}: published live/draining processes keyed by job ID. */
+    private final Map<Long, Child> jobProcesses = new HashMap<>();
     // A failed rmdir must keep the reservation, but an empty leaf cannot run a task.
-    private final Map<Long, Path> failedCleanup = new HashMap<>();
+    private final Map<Long, Path> pendingCleanup = new HashMap<>();
     /** Guarded by {@code this}: two-phase startup reservations keyed by job ID. */
-    private final Map<Long, StartingChild> starting = new HashMap<>();
+    private final Map<Long, StartingChild> pendingStarts = new HashMap<>();
     /**
      * Guarded by {@code this}: final/latest worker-side metric snapshots retained across child exit
      * until {@link #clean(TaskGroupLocation)} or a replacement deployment at the same location.
@@ -158,8 +163,8 @@ public final class JobProcessManager implements AutoCloseable {
     private final Map<TaskGroupLocation, RetainedMetrics> retainedMetrics = new LinkedHashMap<>();
 
     // A slot can outlive its process or be released before the last checkpoint callback.
-    // Count the union of these claims, starting children and live generations exactly once.
-    private final Map<Long, Set<String>> claims = new HashMap<>();
+    // Count the union of slot allocations, pending launches and live generations exactly once.
+    private final Map<Long, Set<String>> slotsPerJob = new HashMap<>();
     private final WorkerLoadProtection protection;
     // Job lease replies must remain ahead of their deadline even during a launch burst.
     private volatile long slowLeaseAt;
@@ -175,7 +180,7 @@ public final class JobProcessManager implements AutoCloseable {
     private final JobProcessOwnershipBatcher ownershipBatcher;
     // A slow ownership check can block writes but must not consume the entire recovery window.
     private final long leaseMillis;
-    // Passed to JobProcessMain. Even a frozen worker cannot keep a child alive past this
+    // Passed to JobProcessRunner. Even a frozen worker cannot keep a child alive past this
     // interval without a confirmed renewal. Never exceed half the membership timeout.
     private final long haltMillis;
     private final LaunchHook launchHook;
@@ -243,7 +248,7 @@ public final class JobProcessManager implements AutoCloseable {
     private void retryCleanup() {
         Map<Long, Path> pending;
         synchronized (this) {
-            pending = Map.copyOf(failedCleanup);
+            pending = Map.copyOf(pendingCleanup);
         }
         pending.forEach(
                 (jobId, leaf) -> {
@@ -252,7 +257,7 @@ public final class JobProcessManager implements AutoCloseable {
                     }
                     Child child;
                     synchronized (this) {
-                        child = children.get(jobId);
+                        child = jobProcesses.get(jobId);
                     }
                     if (child != null && leaf.equals(child.leaf)) {
                         // Terminal reports may retry while the master is unavailable.
@@ -261,7 +266,7 @@ public final class JobProcessManager implements AutoCloseable {
                     try {
                         Files.deleteIfExists(leaf);
                         synchronized (this) {
-                            failedCleanup.remove(jobId, leaf);
+                            pendingCleanup.remove(jobId, leaf);
                         }
                     } catch (IOException busy) {
                         log.debug("Job cgroup is still busy: {}", leaf, busy);
@@ -272,7 +277,7 @@ public final class JobProcessManager implements AutoCloseable {
     private Map<Long, Path> liveLeaves() {
         Map<Long, Path> leaves = new HashMap<>();
         synchronized (this) {
-            children.forEach(
+            jobProcesses.forEach(
                     (id, child) -> {
                         if (child.leaf != null) {
                             leaves.put(id, child.leaf);
@@ -290,22 +295,22 @@ public final class JobProcessManager implements AutoCloseable {
             rejectedSlots++;
             return false;
         }
-        claims.computeIfAbsent(jobId, ignored -> new HashSet<>()).add(sequence);
+        slotsPerJob.computeIfAbsent(jobId, ignored -> new HashSet<>()).add(sequence);
         return true;
     }
 
     /** Release only the matching allocation. Process exit has an independent lifetime. */
     public synchronized void releaseSlot(long jobId, String sequence) {
-        Set<String> slots = claims.get(jobId);
+        Set<String> slots = slotsPerJob.get(jobId);
         if (slots != null && slots.remove(sequence) && slots.isEmpty()) {
-            claims.remove(jobId);
+            slotsPerJob.remove(jobId);
         }
     }
 
     // Direct deployments have no slot. A released token must never authorize a later attempt.
     private boolean hasAllocation(long jobId, Deployment deployment) {
         return deployment.sequence == null
-                || claims.getOrDefault(jobId, Set.of()).contains(deployment.sequence);
+                || slotsPerJob.getOrDefault(jobId, Set.of()).contains(deployment.sequence);
     }
 
     /** Advertise global pressure separately from lack of capacity for a new job JVM. */
@@ -339,7 +344,7 @@ public final class JobProcessManager implements AutoCloseable {
         if (stopped) {
             return "stopped";
         }
-        if (!failedCleanup.isEmpty()) {
+        if (!pendingCleanup.isEmpty()) {
             return "job process cleanup failed";
         }
         if (limits != null && limits.hasPriorGenerations()) {
@@ -350,7 +355,7 @@ public final class JobProcessManager implements AutoCloseable {
             if (slow != 0 && System.nanoTime() - slow < TimeUnit.SECONDS.toNanos(15)) {
                 return "slow ownership renewal";
             }
-            for (Child child : children.values()) {
+            for (Child child : jobProcesses.values()) {
                 if (child.channel.underPressure()) {
                     return "IPC backlog";
                 }
@@ -360,26 +365,26 @@ public final class JobProcessManager implements AutoCloseable {
     }
 
     private Set<Long> chargedJobs() {
-        Set<Long> jobs = new HashSet<>(claims.keySet());
-        jobs.addAll(children.keySet());
-        jobs.addAll(starting.keySet());
-        jobs.addAll(failedCleanup.keySet());
+        Set<Long> jobs = new HashSet<>(slotsPerJob.keySet());
+        jobs.addAll(jobProcesses.keySet());
+        jobs.addAll(pendingStarts.keySet());
+        jobs.addAll(pendingCleanup.keySet());
         return jobs;
     }
 
     private String refusal(long jobId) {
         int maximum = config.getJobProcessMaxSlots();
-        Set<String> slots = claims.get(jobId);
+        Set<String> slots = slotsPerJob.get(jobId);
         if (maximum > 0 && slots != null && slots.size() >= maximum) {
             return "job-process-max-slots";
         }
-        Child child = children.get(jobId);
+        Child child = jobProcesses.get(jobId);
         if (child != null) {
             return child.draining || !child.process.isAlive() || protection.full(child.leaf)
                     ? "process unavailable"
                     : null;
         }
-        StartingChild pending = starting.get(jobId);
+        StartingChild pending = pendingStarts.get(jobId);
         if (pending != null) {
             return pending.aborted ? "cleanup pending" : null;
         }
@@ -399,7 +404,7 @@ public final class JobProcessManager implements AutoCloseable {
             int pending = charged;
             int unsampled = charged;
             long credit = 0;
-            for (Child child : children.values()) {
+            for (Child child : jobProcesses.values()) {
                 if (child.readyAt != 0) {
                     pending--;
                     if (protection.observed(child.readyAt)) {
@@ -454,13 +459,13 @@ public final class JobProcessManager implements AutoCloseable {
 
         synchronized (this) {
             if (stopped
-                    || failedCleanup.containsKey(jobId)
+                    || pendingCleanup.containsKey(jobId)
                     || location.getJobId() != jobId
                     || !hasAllocation(jobId, deployment)) {
                 return TaskDeployState.failed(
                         new IllegalStateException("Cannot deploy " + location));
             }
-            child = children.get(jobId);
+            child = jobProcesses.get(jobId);
             if (child != null) {
                 if (child.draining
                         || !child.process.isAlive()
@@ -475,7 +480,7 @@ public final class JobProcessManager implements AutoCloseable {
                     retainedMetrics.remove(location);
                 }
             } else {
-                pending = starting.get(jobId);
+                pending = pendingStarts.get(jobId);
                 if (pending != null) {
                     if (pending.aborted) {
                         return TaskDeployState.failed(
@@ -490,7 +495,7 @@ public final class JobProcessManager implements AutoCloseable {
                     // Ordinary pressure is checked before assigning the first slot. Do not revoke
                     // an accepted allocation because a later heartbeat reports high CPU.
                     String reason = null;
-                    if (!claims.containsKey(jobId)) {
+                    if (!slotsPerJob.containsKey(jobId)) {
                         reason = pressure();
                         if (reason == null) {
                             reason = refusal(jobId);
@@ -503,7 +508,7 @@ public final class JobProcessManager implements AutoCloseable {
                     }
                     pending = new StartingChild(jobId);
                     pending.groups.put(location, deployment);
-                    starting.put(jobId, pending);
+                    pendingStarts.put(jobId, pending);
                     retainedMetrics.remove(location);
                     launcher = true;
                 }
@@ -539,22 +544,61 @@ public final class JobProcessManager implements AutoCloseable {
             Deployment deployment,
             TaskGroupImmutableInformation info) {
         long jobId = pending.jobId;
-        Child launched;
+        Child launched = null;
+        boolean published = false;
+        boolean allCanceled;
         try {
             launchHook.beforeLaunch(jobId);
             launched = new Child(pending);
-        } catch (IOException | RuntimeException error) {
+            synchronized (this) {
+                boolean abortAll =
+                        stopped || pendingStarts.get(jobId) != pending || pending.aborted;
+                allCanceled =
+                        !abortAll
+                                && !pending.groups.isEmpty()
+                                && pending.groups.values().stream()
+                                        .allMatch(d -> d.cancelRequested);
+                if (abortAll || allCanceled) {
+                    pending.aborted = true;
+                } else {
+                    launched.groups.putAll(pending.groups);
+                    launched.observeExit();
+                    jobProcesses.put(jobId, launched);
+                    pendingStarts.remove(jobId, pending);
+                    published = true;
+                    try {
+                        launched.start();
+                    } catch (RuntimeException | Error failure) {
+                        // No deployment has been dispatched. Fail the waiters synchronously
+                        // and leave capacity and reaping to the registered exit observer.
+                        launched.draining = true;
+                        launched.groups.clear();
+                        throw failure;
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException | Error error) {
             Map<TaskGroupLocation, Deployment> failedGroups;
             synchronized (this) {
                 pending.aborted = true;
                 failedGroups = new HashMap<>(pending.groups);
                 pending.groups.clear();
             }
-            releaseUnpublished(pending);
+            if (launched != null) {
+                launched.destroyUnused();
+            } else {
+                pending.launcher.abort();
+            }
+            if (!published) {
+                releaseUnpublished(pending);
+            }
             TaskDeployState failed = TaskDeployState.failed(error);
+            // Resolve all waiters before scheduling cancellation notifications. The executor
+            // may already be shutting down, and no waiter should depend on a callback.
+            failedGroups.values().forEach(dep -> dep.result.complete(failed));
+            pending.ready.completeExceptionally(error);
             for (Map.Entry<TaskGroupLocation, Deployment> entry : failedGroups.entrySet()) {
                 Deployment dep = entry.getValue();
-                dep.result.complete(failed);
                 if (dep.cancelRequested) {
                     TaskGroupLocation loc = entry.getKey();
                     executor.execute(
@@ -567,32 +611,13 @@ public final class JobProcessManager implements AutoCloseable {
                                                     dep.executionId)));
                 }
             }
-            pending.ready.completeExceptionally(error);
+            if (error instanceof Error) {
+                throw (Error) error;
+            }
             return failed;
         }
 
-        boolean publish;
-        boolean allCanceled;
-        synchronized (this) {
-            boolean abortAll = stopped || starting.get(jobId) != pending || pending.aborted;
-            allCanceled =
-                    !abortAll
-                            && !pending.groups.isEmpty()
-                            && pending.groups.values().stream().allMatch(d -> d.cancelRequested);
-            publish = !abortAll && !allCanceled;
-            if (publish) {
-                launched.groups.putAll(pending.groups);
-                starting.remove(jobId, pending);
-                children.put(jobId, launched);
-                launched.start();
-            } else {
-                // Keep pending in `starting` until unused process & cgroup cleanup finishes so
-                // active() and worker capacity stay accurate while tearing down.
-                pending.aborted = true;
-            }
-        }
-
-        if (publish) {
+        if (published) {
             pending.ready.complete(launched);
             return deployReserved(launched, location, deployment, info);
         }
@@ -639,17 +664,18 @@ public final class JobProcessManager implements AutoCloseable {
         protection.sample(liveLeaves(), WorkerLoadProtection.Trigger.LAUNCH);
         synchronized (this) {
             // Slot grants still charge every claim. If memory shrank, commit only launches that
-            // fit now, instead of letting unstarted claims prevent every JVM from starting.
-            int committed = children.size();
-            for (StartingChild other : starting.values()) {
+            // fit now. Counting reservations that have not yet been approved could block
+            // every launch even when there is enough memory for one JVM.
+            int committed = jobProcesses.size();
+            for (StartingChild other : pendingStarts.values()) {
                 if (other.launchApproved) {
                     committed++;
                 }
             }
             if (stopped
                     || pending.aborted
-                    || starting.get(pending.jobId) != pending
-                    || !failedCleanup.isEmpty()
+                    || pendingStarts.get(pending.jobId) != pending
+                    || !pendingCleanup.isEmpty()
                     || new Headroom(committed).memory <= 0) {
                 throw new IOException(
                         "Unsafe worker load or insufficient memory for reserved job "
@@ -664,17 +690,18 @@ public final class JobProcessManager implements AutoCloseable {
      * cgroup cleanup are confirmed, including bootstrap failures before channel creation.
      */
     private void releaseUnpublished(StartingChild pending) {
-        pending.cleanup.whenComplete(
+        final Path leaf = pending.launcher.leaf;
+        pending.launcher.cleanup.whenComplete(
                 (clean, failure) -> {
                     if (Boolean.TRUE.equals(clean)) {
                         synchronized (this) {
-                            starting.remove(pending.jobId, pending);
+                            pendingStarts.remove(pending.jobId, pending);
                         }
                     } else {
-                        if (pending.leaf != null) {
+                        if (leaf != null) {
                             synchronized (this) {
-                                failedCleanup.put(pending.jobId, pending.leaf);
-                                starting.remove(pending.jobId, pending);
+                                pendingCleanup.put(pending.jobId, leaf);
+                                pendingStarts.remove(pending.jobId, pending);
                             }
                         }
                         log.error(
@@ -742,7 +769,7 @@ public final class JobProcessManager implements AutoCloseable {
         boolean released;
         synchronized (this) {
             if (stopped
-                    || children.get(child.jobId) != child
+                    || jobProcesses.get(child.jobId) != child
                     || child.draining
                     || !child.process.isAlive()) {
                 deployment.syncDeployFailed = true;
@@ -806,7 +833,7 @@ public final class JobProcessManager implements AutoCloseable {
             try {
                 // Allow the ten-second drain plus time for OS exit, without pinning a
                 // deployment thread forever if the operating system cannot reap the JVM.
-                if (!child.terminated.toCompletableFuture().get(15, TimeUnit.SECONDS)) {
+                if (!child.cleanup.toCompletableFuture().get(15, TimeUnit.SECONDS)) {
                     e.addSuppressed(new IOException("Cannot confirm cleanup for " + location));
                 }
             } catch (InterruptedException interrupted) {
@@ -851,11 +878,11 @@ public final class JobProcessManager implements AutoCloseable {
      * false to match thread-mode {@code getActiveExecutionContext()} semantics.
      */
     synchronized boolean active(TaskGroupLocation location) {
-        StartingChild pending = starting.get(location.getJobId());
+        StartingChild pending = pendingStarts.get(location.getJobId());
         if (pending != null && pending.groups.containsKey(location)) {
             return true;
         }
-        Child child = children.get(location.getJobId());
+        Child child = jobProcesses.get(location.getJobId());
         return child != null
                 && (child.groups.containsKey(location) || location.equals(child.lastGroup));
     }
@@ -894,7 +921,7 @@ public final class JobProcessManager implements AutoCloseable {
         Child child;
         Deployment deployment;
         synchronized (this) {
-            StartingChild pending = starting.get(location.getJobId());
+            StartingChild pending = pendingStarts.get(location.getJobId());
             if (pending != null) {
                 Deployment pendingDeployment = pending.groups.get(location);
                 if (pendingDeployment != null) {
@@ -977,15 +1004,15 @@ public final class JobProcessManager implements AutoCloseable {
         List<Child> remaining;
         synchronized (this) {
             stopped = true;
-            starting.values().forEach(p -> p.aborted = true);
+            pendingStarts.values().forEach(p -> p.aborted = true);
             // Keep ownership visible to concurrent probes until each exit is confirmed.
-            remaining = new ArrayList<>(children.values());
+            remaining = new ArrayList<>(jobProcesses.values());
         }
         remaining.forEach(Child::stop);
     }
 
     private synchronized Child lookup(TaskGroupLocation location) {
-        return children.get(location.getJobId());
+        return jobProcesses.get(location.getJobId());
     }
 
     /**
@@ -1013,7 +1040,7 @@ public final class JobProcessManager implements AutoCloseable {
         boolean rejected = terminal == null;
         synchronized (this) {
             if (stopped
-                    || children.get(child.jobId) != child
+                    || jobProcesses.get(child.jobId) != child
                     || !child.groups.remove(group, deployment)) {
                 return;
             }
@@ -1058,17 +1085,17 @@ public final class JobProcessManager implements AutoCloseable {
     }
 
     /**
-     * Runs after OS exit and confirmed cgroup cleanup. Removes {@code child} from {@link
-     * #children}, delivers {@link Child#finalState} if present, and asynchronously reports {@code
-     * FAILED} (carrying each group's {@code executionId}) only for active deployments that did not
-     * already return a synchronous deploy failure. Retained {@code FINISHED} groups are never
-     * reported as failed.
+     * Runs after OS exit once the managed group is empty, even if its directory is still busy.
+     * Removes {@code child} from {@link #jobProcesses}, delivers {@link Child#finalState} if
+     * present, and asynchronously reports {@code FAILED} (carrying each group's {@code
+     * executionId}) only for active deployments that did not already return a synchronous deploy
+     * failure. Retained {@code FINISHED} groups are never reported as failed.
      */
     private void exited(Child child) {
         List<Map.Entry<TaskGroupLocation, Deployment>> lost;
         TaskExecutionState finalState;
         synchronized (this) {
-            if (!children.remove(child.jobId, child) || stopped) {
+            if (!jobProcesses.remove(child.jobId, child) || stopped) {
                 return;
             }
             lost = new ArrayList<>();
@@ -1138,7 +1165,7 @@ public final class JobProcessManager implements AutoCloseable {
                     .put(taskLocation, taskName);
         }
         synchronized (this) {
-            if (stopped || children.get(child.jobId) != child) {
+            if (stopped || jobProcesses.get(child.jobId) != child) {
                 return;
             }
             for (Map.Entry<TaskGroupLocation, Map<TaskLocation, SeaTunnelMetricsContext>> entry :
@@ -1164,7 +1191,7 @@ public final class JobProcessManager implements AutoCloseable {
         Iterator<TaskGroupLocation> iterator = retainedMetrics.keySet().iterator();
         while (retainedMetrics.size() > MAX_RETAINED_METRIC_GROUPS && iterator.hasNext()) {
             TaskGroupLocation candidate = iterator.next();
-            Child live = children.get(candidate.getJobId());
+            Child live = jobProcesses.get(candidate.getJobId());
             if (live == null
                     || (!live.groups.containsKey(candidate)
                             && !live.retained.contains(candidate)
@@ -1180,7 +1207,7 @@ public final class JobProcessManager implements AutoCloseable {
     }
 
     /**
-     * Publish worker-side metric snapshots (merging retained exited snapshots with live children
+     * Publish worker-side metric snapshots (merging retained exited snapshots with live processes
      * keyed by {@link TaskGroupLocation} to avoid both loss and double counting) without ever
      * blocking the Hazelcast metrics collector on IPC.
      */
@@ -1189,7 +1216,7 @@ public final class JobProcessManager implements AutoCloseable {
         List<Child> current;
         synchronized (this) {
             combined = new HashMap<>(retainedMetrics);
-            current = new ArrayList<>(children.values());
+            current = new ArrayList<>(jobProcesses.values());
         }
         for (Child child : current) {
             Map<TaskLocation, SeaTunnelMetricsContext> snapshot = child.metrics;
@@ -1270,13 +1297,12 @@ public final class JobProcessManager implements AutoCloseable {
         private final long jobId;
         private final Map<TaskGroupLocation, Deployment> groups = new HashMap<>();
         private final CompletableFuture<Child> ready = new CompletableFuture<>();
-        // Only the launcher sets this stage. A rejected launch before any OS work is clean.
-        private CompletionStage<Boolean> cleanup = CompletableFuture.completedFuture(true);
-        private Path leaf;
+        private final JobProcessLauncher launcher;
         private boolean aborted;
         private boolean launchApproved;
 
         StartingChild(long jobId) {
+            launcher = new JobProcessLauncher(jobId);
             this.jobId = jobId;
         }
     }
@@ -1323,7 +1349,7 @@ public final class JobProcessManager implements AutoCloseable {
         private final Path leaf;
         private final Process process;
         private volatile boolean stopping;
-        private final CompletionStage<Boolean> terminated;
+        private final CompletionStage<Boolean> cleanup;
         private final JobProcessChannel channel;
         // Bound concurrent checkpoint callback fan-out to the channel's reserved checkpoint
         // capacity so bursts wait cleanly instead of failing with channel overload.
@@ -1332,71 +1358,18 @@ public final class JobProcessManager implements AutoCloseable {
 
         Child(StartingChild pending) throws IOException {
             this.jobId = pending.jobId;
-            ProcessBuilder builder =
-                    new ProcessBuilder(
-                            Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                            "-Xmx" + config.getJobProcessHeapMb() + "m",
-                            "-XX:+ExitOnOutOfMemoryError",
-                            "-Dseatunnel.logs.file_name=worker-process-"
-                                    + node.getThisAddress().getPort()
-                                    + "-"
-                                    + jobId,
-                            "-cp",
-                            System.getProperty(
-                                    "surefire.real.class.path",
-                                    System.getProperty("java.class.path")),
-                            JobProcessMain.class.getName(),
-                            Long.toString(jobId),
-                            Long.toString(haltMillis));
-            for (String key :
-                    List.of(
-                            "file.encoding",
-                            "seatunnel.config",
-                            "SEATUNNEL_HOME",
-                            "seatunnel.home",
-                            "log4j2.configurationFile",
-                            "seatunnel.logs.path")) {
-                if (System.getProperty(key) != null) {
-                    builder.command().add(1, "-D" + key + "=" + System.getProperty(key));
-                }
-            }
-            builder.redirectError(ProcessBuilder.Redirect.INHERIT);
-            leaf =
-                    limits == null
-                            ? null
-                            : limits.prepare(
-                                    jobId,
-                                    path -> {
-                                        pending.leaf = path;
-                                        pending.cleanup = CompletableFuture.completedFuture(false);
-                                    });
-            pending.leaf = leaf;
-            try {
-                checkLaunchMemory(pending);
-                process = JobProcessReplies.start(builder, leaf);
-            } catch (IOException | RuntimeException e) {
-                if (leaf != null) {
-                    pending.cleanup =
-                            CompletableFuture.completedFuture(JobProcessCgroup.remove(leaf));
-                }
-                throw e;
-            }
-            // Draining a busy cgroup can take ten seconds. Keep this off the JDK process
-            // completion thread so a single failed job cannot stall unrelated process exits.
-            terminated =
-                    process.onExit()
-                            .thenApplyAsync(
-                                    ignored -> leaf == null || JobProcessCgroup.remove(leaf),
-                                    CompletableFuture.EXECUTOR);
-            pending.cleanup = terminated;
-            SupplierWithException<InputStream, IOException> replies;
-            try {
-                replies = JobProcessReplies.worker(process);
-                JobProcessMain.writeSettings(config, leaf, process.getOutputStream());
-            } catch (IOException | RuntimeException error) {
-                process.destroyForcibly();
-                throw error;
-            }
+            JobProcessLauncher launcher = pending.launcher;
+            SupplierWithException<InputStream, IOException> replies =
+                    launcher.launch(
+                            config,
+                            node.getThisAddress().getPort(),
+                            haltMillis,
+                            limits,
+                            () -> checkLaunchMemory(pending));
+            leaf = launcher.leaf;
+            process = launcher.process;
+            cleanup = launcher.cleanup;
+            launchHook.afterLaunch(process);
             channel =
                     new JobProcessChannel(
                             (InternalSerializationService) node.getSerializationService(),
@@ -1414,8 +1387,8 @@ public final class JobProcessManager implements AutoCloseable {
                             });
         }
 
-        void start() {
-            terminated.whenCompleteAsync(
+        void observeExit() {
+            cleanup.whenCompleteAsync(
                     (clean, error) -> {
                         if (Boolean.TRUE.equals(clean)) {
                             exited(this);
@@ -1423,7 +1396,7 @@ public final class JobProcessManager implements AutoCloseable {
                             channel.close();
                             if (leaf != null) {
                                 synchronized (JobProcessManager.this) {
-                                    failedCleanup.put(jobId, leaf);
+                                    pendingCleanup.put(jobId, leaf);
                                 }
                                 if (JobProcessCgroup.isEmpty(leaf)) {
                                     exited(this);
@@ -1437,6 +1410,10 @@ public final class JobProcessManager implements AutoCloseable {
                         }
                     },
                     executor);
+        }
+
+        void start() {
+            launchHook.beforeReaderStart(process);
             channel.start(this::handle);
             log.info(
                     "Worker {} launched job {} JVM {}",
@@ -1465,16 +1442,16 @@ public final class JobProcessManager implements AutoCloseable {
             }
             if (!process.isAlive()) {
                 // During worker shutdown the executor may be stopped as soon as close returns.
-                boolean clean = terminated.toCompletableFuture().join();
+                boolean clean = cleanup.toCompletableFuture().join();
                 synchronized (JobProcessManager.this) {
                     if (stopped && clean) {
-                        children.remove(jobId, this);
+                        jobProcesses.remove(jobId, this);
                     }
                 }
             }
         }
 
-        /** Tears down an unpublished child created for a stopped or fully-canceled startup. */
+        /** Discard a JVM that never dispatched a deployment, including a failed reader start. */
         void destroyUnused() {
             stopping = true;
             try {
@@ -1488,7 +1465,7 @@ public final class JobProcessManager implements AutoCloseable {
             if (!process.isAlive()) {
                 // Preserve the cancellation acknowledgement ordering on normal cleanup.
                 // An exceptional completion is handled by releaseUnpublished as well.
-                terminated.handle((clean, error) -> clean).toCompletableFuture().join();
+                cleanup.handle((clean, error) -> clean).toCompletableFuture().join();
             }
         }
 
@@ -1623,12 +1600,12 @@ public final class JobProcessManager implements AutoCloseable {
 
         /**
          * Handles child-to-parent IPC commands. Rejects any command if this {@link Child} is no
-         * longer the current entry in {@link #children}. Runs on the lease pool for {@code lease},
-         * control pool for {@code status}, and handler pool for task/metrics/counter RPCs.
+         * longer the current entry in {@link #jobProcesses}. Runs on the lease pool for {@code
+         * lease}, control pool for {@code status}, and handler pool for task/metrics/counter RPCs.
          */
         private Object handle(String command, ObjectDataInput data) throws Exception {
             synchronized (JobProcessManager.this) {
-                if (stopped || children.get(jobId) != this) {
+                if (stopped || jobProcesses.get(jobId) != this) {
                     throw new IOException("Stale job process " + jobId);
                 }
             }

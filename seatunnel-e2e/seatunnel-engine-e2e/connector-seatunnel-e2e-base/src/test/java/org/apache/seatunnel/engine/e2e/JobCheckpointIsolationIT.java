@@ -25,6 +25,7 @@ import org.apache.seatunnel.engine.common.config.ConfigProvider;
 import org.apache.seatunnel.engine.common.config.EngineConfig;
 import org.apache.seatunnel.engine.common.config.JobConfig;
 import org.apache.seatunnel.engine.common.config.SeaTunnelConfig;
+import org.apache.seatunnel.engine.common.config.YamlSeaTunnelConfigBuilder;
 import org.apache.seatunnel.engine.common.config.server.CheckpointConfig;
 import org.apache.seatunnel.engine.common.config.server.SlotServiceConfig;
 import org.apache.seatunnel.engine.common.job.JobStatus;
@@ -44,6 +45,7 @@ import com.hazelcast.client.config.ClientConfig;
 import com.hazelcast.instance.impl.HazelcastInstanceImpl;
 import lombok.extern.slf4j.Slf4j;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -395,8 +397,13 @@ public class JobCheckpointIsolationIT {
 
         try {
             SeaTunnelConfig masterConfig = getSeaTunnelConfig(testClusterName);
-            SeaTunnelConfig workerConfig = getSeaTunnelConfig(testClusterName);
-            workerConfig.getEngineConfig().setJobProcessLimit(processLimit);
+            SeaTunnelConfig workerConfig =
+                    processLimit == 0
+                            ? threadWorkerConfig(testClusterName)
+                            : getSeaTunnelConfig(testClusterName);
+            if (processLimit > 0) {
+                workerConfig.getEngineConfig().setJobProcessLimit(processLimit);
+            }
             masterNode = SeaTunnelServerStarter.createMasterHazelcastInstance(masterConfig);
             if (processLimit > 0) {
                 // Four groups compete for a 1+3 slot layout. One job must cross the worker
@@ -414,6 +421,11 @@ public class JobCheckpointIsolationIT {
                 secondWorker = SeaTunnelServerStarter.createWorkerHazelcastInstance(other);
             }
             workerNode = SeaTunnelServerStarter.createWorkerHazelcastInstance(workerConfig);
+            SeaTunnelServer workerServer =
+                    workerNode.node.getNodeEngine().getService(SeaTunnelServer.SERVICE_NAME);
+            Assertions.assertEquals(
+                    processLimit > 0,
+                    workerServer.getTaskExecutionService().getProcesses() != null);
             awaitClusterSize(masterNode, processLimit > 0 ? 3 : 2);
 
             if (processLimit > 0) {
@@ -659,8 +671,37 @@ public class JobCheckpointIsolationIT {
                 .execute();
     }
 
+    private static SeaTunnelConfig threadWorkerConfig(String cluster) {
+        // Verify the full rollback configuration with a real worker and running jobs.
+        String yaml =
+                String.join(
+                        "\n",
+                        "seatunnel:",
+                        "  engine:",
+                        "    job-process-limit: 0",
+                        "    job-process-cgroup-root: ''",
+                        "    job-process-memory-mb: 0",
+                        "    job-process-cpu-millis: 0",
+                        "    job-process-total-memory-mb: 0",
+                        "    job-process-total-cpu-millis: 0",
+                        "    job-process-max-concurrent-starts: 0",
+                        "    job-process-max-slots: 0",
+                        "    worker-load-protection:",
+                        "      enabled: false");
+        return configureCluster(
+                cluster,
+                new YamlSeaTunnelConfigBuilder(
+                                new ByteArrayInputStream(
+                                        yaml.getBytes(java.nio.charset.StandardCharsets.UTF_8)))
+                        .build());
+    }
+
     private static SeaTunnelConfig getSeaTunnelConfig(String testClusterName) {
-        SeaTunnelConfig seaTunnelConfig = ConfigProvider.locateAndGetSeaTunnelConfig();
+        return configureCluster(testClusterName, ConfigProvider.locateAndGetSeaTunnelConfig());
+    }
+
+    private static SeaTunnelConfig configureCluster(
+            String testClusterName, SeaTunnelConfig seaTunnelConfig) {
         seaTunnelConfig
                 .getHazelcastConfig()
                 .setClusterName(TestUtils.getClusterName(testClusterName));

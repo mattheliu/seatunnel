@@ -386,6 +386,7 @@ public class WorkerResourceSnapshotRestIT {
             Assertions.assertEquals(
                     8, jobs.stream().map(ClientJobProxy::getJobId).distinct().count());
             ClientJobProxy holder = awaitSingleProcessOwner(jobs, port, address);
+            assertOnlyOneProcessReserved(server);
             jobs.remove(holder);
             // Cancel all but one waiter. No cancellation may free the live job's process.
             while (jobs.size() > 1) {
@@ -411,6 +412,7 @@ public class WorkerResourceSnapshotRestIT {
             cancelJobWithDeadline(holder);
             awaitJobStatus(holder, JobStatus.CANCELED);
             ClientJobProxy promoted = awaitSingleProcessOwner(jobs, standbyPort, address);
+            assertOnlyOneProcessReserved(server);
             cancelJobWithDeadline(promoted);
             awaitJobStatus(promoted, JobStatus.CANCELED);
             awaitView(standbyPort, address, 16, 16, 0, Collections.emptyList());
@@ -432,6 +434,12 @@ public class WorkerResourceSnapshotRestIT {
             shutdown(standby);
             shutdown(master);
         }
+    }
+
+    private static void assertOnlyOneProcessReserved(SeaTunnelServer server) {
+        Map<String, String> summary = server.getSlotService().getWorkerProfile().processSummary();
+        Assertions.assertEquals("1", summary.get("reserved"));
+        Assertions.assertEquals("0", summary.get("available"));
     }
 
     private static ClientJobProxy awaitSingleProcessOwner(

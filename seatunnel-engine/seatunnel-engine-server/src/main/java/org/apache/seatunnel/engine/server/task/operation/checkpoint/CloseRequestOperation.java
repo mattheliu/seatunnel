@@ -22,6 +22,7 @@ import org.apache.seatunnel.engine.common.Constant;
 import org.apache.seatunnel.engine.server.SeaTunnelServer;
 import org.apache.seatunnel.engine.server.exception.TaskGroupContextNotFoundException;
 import org.apache.seatunnel.engine.server.execution.TaskLocation;
+import org.apache.seatunnel.engine.server.execution.TaskServices;
 import org.apache.seatunnel.engine.server.serializable.TaskDataSerializerHook;
 import org.apache.seatunnel.engine.server.task.SourceSeaTunnelTask;
 import org.apache.seatunnel.engine.server.task.operation.TracingOperation;
@@ -49,11 +50,11 @@ public class CloseRequestOperation extends TracingOperation implements Identifie
 
     @Override
     public void runInternal() throws Exception {
-        SeaTunnelServer server = getService();
+        TaskServices services = getService();
         RetryUtils.retryWithException(
                 () -> {
                     SourceSeaTunnelTask<?, ?> task =
-                            server.getTaskExecutionService().getTask(readerLocation);
+                            services.getTaskExecutionService().getTask(readerLocation);
                     task.close();
                     return null;
                 },
@@ -62,7 +63,7 @@ public class CloseRequestOperation extends TracingOperation implements Identifie
                         true,
                         exception ->
                                 exception instanceof TaskGroupContextNotFoundException
-                                        && !server.taskIsEnded(
+                                        && !services.taskIsEnded(
                                                 readerLocation.getTaskGroupLocation()),
                         Constant.OPERATION_RETRY_SLEEP));
     }

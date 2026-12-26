@@ -163,7 +163,7 @@ public class TaskExecutionService implements DynamicMetricsProvider {
 
     // Exactly one side owns a process channel. Ordinary thread-mode workers have neither.
     @Getter private final JobProcessManager processes;
-    private final JobProcessMain parent;
+    private final JobProcessRunner runner;
     private final SerializationService serializer;
 
     /** Shared engine context exposing state-store abstractions. */
@@ -292,7 +292,7 @@ public class TaskExecutionService implements DynamicMetricsProvider {
                 config == null || config.getEngineConfig().getJobProcessLimit() == 0
                         ? ConfigProvider.locateAndGetSeaTunnelConfig()
                         : config;
-        this.parent = null;
+        this.runner = null;
         this.serializer = nodeEngine.getSerializationService();
         this.hzInstanceName = nodeEngine.getHazelcastInstance().getName();
         this.nodeEngine = nodeEngine;
@@ -336,10 +336,10 @@ public class TaskExecutionService implements DynamicMetricsProvider {
 
     /** Child runtime uses the same task trackers, queues and class loaders without a member. */
     TaskExecutionService(
-            JobProcessMain parent,
+            JobProcessRunner runner,
             SeaTunnelConfig config,
             InternalSerializationService serializer) {
-        this.parent = parent;
+        this.runner = runner;
         this.serializer = serializer;
         this.processes = null;
         this.seaTunnelConfig = config;
@@ -367,17 +367,17 @@ public class TaskExecutionService implements DynamicMetricsProvider {
 
     /** Returns the worker RPC endpoint only when this service runs inside a job JVM. */
     public TaskGateway getWorkerGateway() {
-        return parent;
+        return runner;
     }
 
     /** Restore the previous metrics snapshot through the owning worker. */
     public SeaTunnelMetricsContext loadProcessMetrics(TaskLocation location) {
-        return parent.channel.<SeaTunnelMetricsContext>request("metrics", location).join();
+        return runner.channel.<SeaTunnelMetricsContext>request("metrics", location).join();
     }
 
     /** Keep error limits shared by all subtasks, including those on other workers. */
     public CounterStateStore<String> processErrorCounters() {
-        return parent;
+        return runner;
     }
 
     /** Forward worker-bound operations only. The child executes their existing handlers. */
@@ -622,7 +622,7 @@ public class TaskExecutionService implements DynamicMetricsProvider {
                 Set<URL> jars = new HashSet<>();
                 Set<ConnectorJarIdentifier> connectorJarIdentifiers =
                         connectorJarIdentifiersList.get(i);
-                if (parent == null && !CollectionUtils.isEmpty(connectorJarIdentifiers)) {
+                if (runner == null && !CollectionUtils.isEmpty(connectorJarIdentifiers)) {
                     // Prioritize obtaining the jar package file required for the current task
                     // execution
                     // from the local, if it does not exist locally, it will be downloaded from the
@@ -889,12 +889,12 @@ public class TaskExecutionService implements DynamicMetricsProvider {
      */
     void notifyTaskStatusToMaster(
             TaskGroupLocation taskGroupLocation, TaskExecutionState taskExecutionState) {
-        if (parent != null) {
+        if (runner != null) {
             try {
-                parent.channel.request("status", taskExecutionState).join();
+                runner.channel.request("status", taskExecutionState).join();
             } catch (RuntimeException failure) {
                 // A missing terminal event would leave a live reservation on the worker.
-                parent.channel.close();
+                runner.channel.close();
                 throw failure;
             }
             return;
@@ -1107,11 +1107,11 @@ public class TaskExecutionService implements DynamicMetricsProvider {
     }
 
     private void updateMetricsContextInImap() {
-        if (parent != null) {
+        if (runner != null) {
             try {
                 Map<TaskLocation, String> names = new HashMap<>();
                 Map<TaskLocation, SeaTunnelMetricsContext> snapshot = collectLocalMetricsMap(names);
-                parent.channel.request("report", snapshot, names).join();
+                runner.channel.request("report", snapshot, names).join();
             } catch (RuntimeException error) {
                 logger.warning(
                         "Could not report child task metrics, will retry on next interval", error);
@@ -1423,8 +1423,8 @@ public class TaskExecutionService implements DynamicMetricsProvider {
     }
 
     public void reportEvent(Event e) {
-        if (parent != null) {
-            parent.channel.request("event", e).join();
+        if (runner != null) {
+            runner.channel.request("event", e).join();
             return;
         }
         eventService.reportEvent(e);
